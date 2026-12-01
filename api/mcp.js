@@ -289,7 +289,7 @@ async function callTool(name, rawArgs, ctx) {
     } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
     const cols = rows.length ? Object.keys(rows[0]) : [];
-    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, 비용은 추정)`];
+    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : "비용은 추정"})`];
     if (cols.length) {
       md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
       rows.slice(0, 60).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
