@@ -271,13 +271,19 @@ async function callTool(name, rawArgs, ctx) {
     if (by === "openai_actual") {
       const k = new Date(Date.now() + 9 * 3600000), y = k.getUTCFullYear(), m = k.getUTCMonth();
       const start = Math.floor(Date.UTC(y, m - 1, 1) / 1000);
-      const items = await O.fetchOrgCosts(start);
+      // 1시간 캐시 — 대시보드를 열 때마다 OpenAI를 부르지 않고, 조회가 막히면 마지막 값을 쓴다
+      let cached = await U.cacheGet("openai_costs"), items, fetchedAt, stale = null;
+      if (cached && cached.start === start && Date.now() - cached.at < 3600000) { items = cached.items; fetchedAt = cached.at; }
+      else {
+        try { items = await O.fetchOrgCosts(start); fetchedAt = Date.now(); await U.cacheSet("openai_costs", { start, at: fetchedAt, items }); }
+        catch (e) { if (!cached || cached.start !== start) throw e; items = cached.items; fetchedAt = cached.at; stale = e.message; }
+      }
       const month = k.toISOString().slice(0, 7);
       const r4 = (v) => Math.round(v * 10000) / 10000;
       const monthTotal = items.filter((x) => x.date.slice(0, 7) === month).reduce((a, x) => a + x.usd, 0);
       const prevMonth = new Date(Date.UTC(y, m - 1, 1)).toISOString().slice(0, 7);
       const prevTotal = items.filter((x) => x.date.slice(0, 7) === prevMonth).reduce((a, x) => a + x.usd, 0);
-      out = { meta: { 기준: "OpenAI 조직 Costs API 실제 청구액(USD, UTC 날짜, 조직 전체 — 이미지 외 사용 포함, 반영 지연 있음)", 이번달: month, "이번 달 합계(USD)": r4(monthTotal), 지난달: prevMonth, "지난달 합계(USD)": r4(prevTotal) },
+      out = { meta: { 기준: "OpenAI 조직 Costs API 실제 청구액(USD, UTC 날짜, 조직 전체 — 이미지 외 사용 포함, 반영 지연 있음)", 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month, "이번 달 합계(USD)": r4(monthTotal), 지난달: prevMonth, "지난달 합계(USD)": r4(prevTotal) },
         rows: items.map((x) => ({ 날짜: x.date, 항목: x.line_item, "청구액(USD)": r4(x.usd), 월: x.date.slice(0, 7) })).sort((a, b) => (a.날짜 < b.날짜 ? -1 : a.날짜 > b.날짜 ? 1 : 0)) };
       out.rows.unshift({ 날짜: "", 항목: "(이번 달 합계)", "청구액(USD)": r4(monthTotal), 월: month });
     } else out = await U.report(by, { limit: args.limit });
