@@ -314,13 +314,39 @@ async function callTool(name, rawArgs, ctx) {
         catch (e) { if (!cached || cached.month !== month) throw e; res = cached.res; fetchedAt = cached.at; stale = e.message; }
       }
       const r2 = (v) => Math.round(v * 100) / 100;
-      const net = (x) => x.cost + x.credits;
+      const net = (x) => x.cost; // 크레딧 차감 전 사용액 — 선불 충전금이 결제 내역에 크레딧으로 잡히면 차감 후 금액은 0이 되므로
       const cur = res.rows.filter((x) => x.date.slice(0, 7) === month);
       const currency = (res.rows[0] && res.rows[0].currency) || "";
       const total = cur.reduce((a, x) => a + net(x), 0);
-      out = { meta: { 기준: "Google Cloud 결제 내역 BigQuery 내보내기(Standard usage cost) — Gemini API, 크레딧 차감 후, 한국시간 날짜, 하루쯤 늦게 반영", 상태: res.notReady ? "내보내기 데이터가 아직 없음(켠 뒤 첫 데이터까지 몇 시간~5일)" : "정상", 통화: currency, 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month, "이번 달 합계": r2(total) },
+      out = { meta: { 기준: "Google Cloud 결제 내역 BigQuery 내보내기(Standard usage cost) — Gemini API 사용액(크레딧 차감 전), 한국시간 날짜, 하루쯤 늦게 반영", 상태: res.notReady ? "내보내기 데이터가 아직 없음(켠 뒤 첫 데이터까지 몇 시간~5일)" : "정상", 통화: currency, 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month, "이번 달 합계": r2(total) },
         rows: [{ 날짜: "", 항목: "(이번 달 합계)", 금액: res.notReady ? null : r2(total), 통화: currency, 월: month, 상태: res.notReady ? "데이터 대기" : "정상" }]
           .concat(res.rows.map((x) => ({ 날짜: x.date, 항목: x.sku, 금액: r2(net(x)), 통화: x.currency, 월: x.date.slice(0, 7), 상태: "정상" }))) };
+      // 선불 충전 잔액(GEMINI_CREDIT_LEDGER JSON): {currency:"KRW", fx:원/달러, entries:[{date:KST 날짜, add:충전액}], snapshot:{at:ISO, balance:화면 잔액}}
+      // 결제 내역이 들어오면 충전 합 − 첫 충전일 이후 실제 청구, 아직이면 화면 잔액 − 그 뒤 서버 추정 비용 × 환율.
+      let gl = null;
+      try { gl = JSON.parse(process.env.GEMINI_CREDIT_LEDGER || "null"); } catch (e) { gl = null; }
+      if (gl && Array.isArray(gl.entries) && gl.entries.length) {
+        const fx = Number(gl.fx) || 0, first = gl.entries.map((x) => x.date).sort()[0];
+        const adds = gl.entries.reduce((a, x) => a + Number(x.add || 0), 0);
+        let bal, basis;
+        if (!res.notReady) {
+          const spent = res.rows.filter((x) => x.date >= first).reduce((a, x) => a + net(x), 0);
+          bal = adds - spent; basis = `충전 합 ${Math.round(adds)} − ${first} 이후 실제 청구 ${Math.round(spent)}(결제 내역)`;
+        } else if (gl.snapshot && fx) {
+          const est = await U.sumEstimate(["gemini", "lyria"], gl.snapshot.at);
+          const later = gl.entries.filter((x) => x.date > new Date(Date.parse(gl.snapshot.at) + 9 * 3600000).toISOString().slice(0, 10)).reduce((a, x) => a + Number(x.add || 0), 0);
+          bal = Number(gl.snapshot.balance) + later - est * fx;
+          basis = `화면 잔액 ${gl.snapshot.balance}(${new Date(Date.parse(gl.snapshot.at) + 9 * 3600000).toISOString().slice(0, 16).replace("T", " ")}) − 그 뒤 서버 추정 $${r2(est)} × ${fx}원(결제 내역 들어오기 전 임시 계산)`;
+        }
+        if (bal != null) {
+          const estMonthUsd = await U.sumEstimate(["gemini", "lyria"], new Date(Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), 1) - 9 * 3600000).toISOString());
+          const perDay = fx ? estMonthUsd * fx / k.getUTCDate() : 0;
+          const runout = perDay > 0 ? new Date(Date.now() + 9 * 3600000 + bal / perDay * 86400000).toISOString().slice(0, 10) : null;
+          out.meta["남은 충전 잔액"] = Math.round(bal);
+          out.meta["잔액 기준"] = basis;
+          out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", 금액: Math.round(bal), 통화: gl.currency || "KRW", 월: month, 상태: "정상", 환율: fx || null, 비고: (runout ? `이번 달 하루 평균(추정)으로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · ${basis}` });
+        }
+      }
     } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
     const cols = rows.length ? Object.keys(rows[0]) : [];
