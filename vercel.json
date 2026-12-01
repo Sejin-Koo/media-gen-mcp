@@ -1,0 +1,9 @@
+{
+  "functions": {
+    "api/mcp.js": { "maxDuration": 300 },
+    "api/cleanup.js": { "maxDuration": 60 }
+  },
+  "crons": [
+    { "path": "/api/cleanup", "schedule": "17 18 * * *" }
+  ]
+}

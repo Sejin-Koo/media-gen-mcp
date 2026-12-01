@@ -1,0 +1,16 @@
+{
+  "name": "gemini-media-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Google Gemini 이미지(Nano Banana)·음원(Lyria) 생성 MCP 서버 - 포니링크 기반기술사업부문",
+  "main": "api/mcp.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "smoketest": "node scripts/smoketest.js"
+  },
+  "dependencies": {
+    "@vercel/blob": "^2.0.0"
+  }
+}

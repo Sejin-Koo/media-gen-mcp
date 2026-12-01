@@ -1,0 +1,236 @@
+// Gemini 미디어 생성 MCP 서버 — 이미지(Nano Banana)·음원(Lyria)
+// Vercel 서버리스 함수, 커스텀 JSON-RPC 핸들러(무상태). 구조는 openai-image-mcp와 같다.
+// 엔드포인트: POST /api/mcp?k=<게이트키>
+// 환경변수: GEMINI_API_KEY, BLOB_READ_WRITE_TOKEN(Blob 연결 시 자동), MEDIA_RETENTION_DAYS(기본 30),
+//          MCP_GATE_KEYS, MCP_GATE_MODE
+
+const G = require("../lib/gemini");
+const S = require("../lib/store");
+
+const SERVER_INFO = { name: "gemini-media-mcp", version: "1.0.0" };
+const INLINE_IMAGE_MAX = 1.5 * 1024 * 1024; // 이보다 큰 이미지는 링크로만 준다(응답 크기 보호)
+
+const GATE_KEYS = (process.env.MCP_GATE_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
+const GATE_MODE = (process.env.MCP_GATE_MODE || "observe").trim().toLowerCase();
+
+function keyLabel(k) {
+  if (!k) return "(none)";
+  const m = String(k).match(/^plk_([A-Za-z0-9]+)_/);
+  return m ? m[1] : `${String(k).slice(0, 8)}…`;
+}
+
+// ── MCP 프로토콜 버전 (openai-image-mcp와 같은 목록 — SDK SUPPORTED_PROTOCOL_VERSIONS와 일치) ──
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
+const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
+function negotiateProtocolVersion(requested) {
+  return SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : LATEST_PROTOCOL_VERSION;
+}
+function protocolVersionHeaderError(req) {
+  const raw = req.headers && req.headers["mcp-protocol-version"];
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  if (!v || SUPPORTED_PROTOCOL_VERSIONS.includes(v)) return null;
+  return {
+    jsonrpc: "2.0",
+    error: { code: -32000, message: `Bad Request: Unsupported protocol version: ${v} (supported versions: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")})` },
+    id: null,
+  };
+}
+
+const IMAGE_MODEL_DESC = Object.entries(G.IMAGE_MODELS)
+  .map(([id, m]) => `${id}=${m.label}(${m.sizes.join("·")})`)
+  .join(", ");
+
+const TOOLS = [
+  {
+    name: "gemini_generate_image",
+    title: "이미지 생성·편집 (Google Nano Banana)",
+    description:
+      "Google Gemini 이미지 모델(Nano Banana)로 이미지를 만들거나, 참조 이미지 주소를 주면 그 이미지를 고친다. " +
+      "사진 같은 이미지, 고해상도(2K·4K), 가로로 긴 화면비(16:9·21:9·8:1), 같은 인물·제품을 여러 장에서 일관되게 유지하는 작업, 이미 만든 이미지의 부분 수정에 강하다. " +
+      "결과 파일은 보존기간 동안 내려받을 수 있는 주소로 저장되고, 1.5MB 이하이면 이미지도 함께 돌려준다. " +
+      "과금 API(호출 1회 = 실제 비용). 기본 모델 Nano Banana 2.1 1K 기준 장당 약 $0.034.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "만들 이미지 설명(한국어·영어 모두 가능). 편집이면 무엇을 어떻게 바꿀지 적는다. 이미지에 넣을 글자는 따옴표로 정확히 적는다." },
+        model: { type: "string", enum: Object.keys(G.IMAGE_MODELS), default: G.DEFAULT_IMAGE_MODEL, description: `모델. ${IMAGE_MODEL_DESC}. 시안·대량은 lite, 최고 품질은 pro.` },
+        aspect_ratio: { type: "string", enum: G.ASPECT_RATIOS, default: "1:1", description: "화면비. PPT 슬라이드는 16:9, 세로 포스터는 3:4·9:16." },
+        image_size: { type: "string", enum: G.IMAGE_SIZES, default: "1K", description: "해상도(긴 변 기준 1K≈1,400px, 2K≈2,750px, 4K≈5,500px). 높을수록 비싸다. 모델이 지원하지 않으면 지원하는 최대값으로 바꾼다." },
+        reference_images: { type: "array", items: { type: "string" }, description: "참조·편집할 이미지의 http(s) 주소 목록(최대 14장, 장당 7MB). 이 도구가 앞서 돌려준 파일 주소를 넣으면 이어서 고칠 수 있다." },
+        google_search: { type: "boolean", default: false, description: "true면 구글 검색 결과를 참고해 그린다(실제 장소·최신 정보가 필요한 그림). 일부 모델만 지원." },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "gemini_generate_music",
+    title: "음원 생성 (Google Lyria)",
+    description:
+      "Google Lyria로 음악을 만든다. lyria-3.5는 보컬·가사가 있는 전곡(보통 1~3분, 길이는 프롬프트로 조절), lyria-3-clip-preview는 30초 클립(배경음·징글). " +
+      "가사는 따로 주지 않으면 모델이 만들고, 만든 가사를 함께 돌려준다. 연주곡이면 프롬프트에 'instrumental, no vocals'를 넣는다. " +
+      "곡 구성은 [Intro] -> [Verse] -> [Chorus] -> [Outro]처럼 적을 수 있다. 특정 가수 목소리·기존 곡 가사는 안전 필터에 막힌다. " +
+      "결과는 보존기간 동안 내려받을 수 있는 MP3(또는 WAV) 주소로 준다. 생성에 30초~2분 걸린다. 과금 API(전곡 약 $0.08, 클립 약 $0.04).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "장르·분위기·악기·템포·언어·길이·곡 구성. 직접 쓴 가사를 넣으려면 'Lyrics:' 아래에 적는다." },
+        model: { type: "string", enum: Object.keys(G.MUSIC_MODELS), default: G.DEFAULT_MUSIC_MODEL, description: "lyria-3.5=전곡(보컬·가사, WAV·참조 이미지 지원), lyria-3-clip-preview=30초 클립, lyria-3-pro-preview=전곡(구형)." },
+        format: { type: "string", enum: ["mp3", "wav"], default: "mp3", description: "파일 형식. wav는 lyria-3.5만(용량이 약 10배)." },
+        reference_images: { type: "array", items: { type: "string" }, description: "곡의 영감이 될 이미지 http(s) 주소(lyria-3.5만, 최대 10장)." },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "gemini_media_status",
+    title: "Gemini 미디어 서버 상태",
+    description: "API 키·파일 저장소 설정 여부, 보존기간, 지금 쓸 수 있는 이미지·음원 모델 목록, 저장된 파일 수·용량을 돌려준다(비밀값은 돌려주지 않음). 생성이 실패할 때 먼저 부른다.",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+
+// 일부 클라이언트는 인자를 문자열로 보낸다(배열은 JSON 문자열) — sys-mcp-server-dev 1-10
+function normalizeArgs(a) {
+  const out = Object.assign({}, a || {});
+  if (typeof out.reference_images === "string") {
+    const s = out.reference_images.trim();
+    if (s.startsWith("[")) { try { out.reference_images = JSON.parse(s); } catch (e) { out.reference_images = [s]; } }
+    else out.reference_images = s ? s.split(/[\s,]+/).filter(Boolean) : [];
+  }
+  if (typeof out.google_search === "string") out.google_search = out.google_search === "true";
+  if (out.image_size !== undefined) out.image_size = String(out.image_size).toUpperCase().replace(/^512K?$/, "512");
+  return out;
+}
+
+function usd(n) {
+  return n == null ? "확인 안 됨" : `$${n.toFixed(n < 0.1 ? 4 : 3)}`;
+}
+
+async function callTool(name, rawArgs) {
+  const args = normalizeArgs(rawArgs);
+  if (name === "gemini_generate_image") {
+    const r = await G.generateImage(args);
+    const ext = r.mimeType === "image/png" ? "png" : r.mimeType === "image/webp" ? "webp" : "jpg";
+    let saved;
+    try { saved = await S.saveMedia(r.buffer, { kind: "image", ext, contentType: r.mimeType }); }
+    catch (e) { saved = { saved: false, reason: `파일 저장 실패: ${e.message}` }; }
+    const lines = [
+      `이미지 생성 완료 — ${r.label} (${r.model})`,
+      `크기: ${r.dims ? `${r.dims.w}×${r.dims.h}px` : "확인 안 됨"} · 화면비 ${r.aspectRatio} · 해상도 ${r.imageSize} · ${Math.round(r.buffer.length / 1024)}KB · ${r.seconds}초`,
+      r.refCount ? `참조 이미지 ${r.refCount}장 사용` : null,
+      r.sizeNote || null,
+      saved.saved ? `파일 주소: ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
+      saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
+      `예상 비용(공식 가격표 기준 추정): ${usd(r.priceUsd)}`,
+      r.modelText ? `모델 메모: ${r.modelText.slice(0, 500)}` : null,
+    ].filter(Boolean);
+    const content = [{ type: "text", text: lines.join("\n") }];
+    if (r.buffer.length <= INLINE_IMAGE_MAX) content.push({ type: "image", data: r.buffer.toString("base64"), mimeType: r.mimeType });
+    else content.push({ type: "text", text: `이미지가 ${Math.round(r.buffer.length / 1048576 * 10) / 10}MB라 응답에 싣지 않았습니다. 위 주소로 보세요.` });
+    return { content, isError: false };
+  }
+
+  if (name === "gemini_generate_music") {
+    const r = await G.generateMusic(args);
+    let saved;
+    try { saved = await S.saveMedia(r.buffer, { kind: "music", ext: r.ext, contentType: r.mimeType }); }
+    catch (e) { saved = { saved: false, reason: `파일 저장 실패: ${e.message}` }; }
+    const mm = r.durationSec != null ? `${Math.floor(r.durationSec / 60)}분 ${Math.round(r.durationSec % 60)}초` : "확인 안 됨";
+    const lines = [
+      `음원 생성 완료 — ${r.label} (${r.model})`,
+      `길이: ${mm} · ${r.ext.toUpperCase()} · ${Math.round(r.buffer.length / 1024)}KB · 생성 ${r.seconds}초`,
+      saved.saved ? `파일 주소(브라우저에서 바로 재생): ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
+      saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
+      `예상 비용(공식 가격표 기준 추정): ${usd(r.priceUsd)}`,
+      r.lyrics ? `\n가사·구성(모델이 돌려준 원문):\n${r.lyrics.slice(0, 6000)}` : "가사 없음(연주곡)",
+    ].filter(Boolean);
+    return { content: [{ type: "text", text: lines.join("\n") }], isError: !saved.saved };
+  }
+
+  if (name === "gemini_media_status") {
+    const status = {
+      server: SERVER_INFO,
+      apiKeyConfigured: !!(process.env.GEMINI_API_KEY || "").trim(),
+      blobConfigured: S.blobConfigured(),
+      retentionDays: S.retentionDays(),
+      defaultImageModel: G.DEFAULT_IMAGE_MODEL,
+      defaultMusicModel: G.DEFAULT_MUSIC_MODEL,
+    };
+    try { status.availableModels = await G.listMediaModels(); } catch (e) { status.modelListError = e.message; }
+    try { status.storage = await S.cleanupExpired({ dryRun: true }); } catch (e) { status.storageError = e.message; }
+    return { content: [{ type: "text", text: JSON.stringify(status, null, 2) }], isError: false };
+  }
+
+  const err = new Error(`알 수 없는 도구입니다: ${name}`);
+  err.rpcCode = -32602;
+  throw err;
+}
+
+async function handleRpc(payload) {
+  const { id = null, method, params } = payload || {};
+  switch (method) {
+    case "initialize":
+      return { jsonrpc: "2.0", id, result: { protocolVersion: negotiateProtocolVersion(params && params.protocolVersion), capabilities: { tools: {} }, serverInfo: SERVER_INFO } };
+    case "ping":
+      return { jsonrpc: "2.0", id, result: {} };
+    case "tools/list":
+      return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+    case "tools/call": {
+      const name = params && params.name;
+      if (!TOOLS.some((t) => t.name === name)) return { jsonrpc: "2.0", id, error: { code: -32602, message: `알 수 없는 도구입니다: ${name}` } };
+      try {
+        return { jsonrpc: "2.0", id, result: await callTool(name, (params && params.arguments) || {}) };
+      } catch (e) {
+        console.log(`[tool] ${name} failed: ${e.message}`);
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `실패: ${e.message}` }], isError: true } };
+      }
+    }
+    default:
+      return { jsonrpc: "2.0", id, error: { code: -32601, message: `지원하지 않는 method입니다: ${method}` } };
+  }
+}
+
+module.exports = async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, mcp-protocol-version");
+  if (req.method === "OPTIONS") { res.status(204).end(); return; }
+
+  // ─── 접근 게이트(sys-mcp-gatekey 2-2) — 호출 1회가 곧 과금이라 기본 차단 ───
+  {
+    let gk = (req.query && req.query.k) || null;
+    if (!gk) { try { gk = new URL(req.url, "http://localhost").searchParams.get("k"); } catch (e) { gk = null; } }
+    const allowed = GATE_KEYS.length === 0 || (!!gk && GATE_KEYS.includes(gk));
+    console.log(`[gate] mode=${GATE_MODE} caller=${keyLabel(gk)} allowed=${allowed}`);
+    if (!allowed && GATE_MODE === "enforce") {
+      res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "접근 권한이 없습니다. 발급받은 게이트키가 포함된 주소(…/api/mcp?k=<발급키>)로 호출하세요." } });
+      return;
+    }
+  }
+
+  const pvError = protocolVersionHeaderError(req);
+  if (pvError) { res.status(400).json(pvError); return; }
+
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST, OPTIONS");
+    res.status(405).json({ error: "이 엔드포인트는 POST만 지원합니다 (stateless JSON-RPC)." });
+    return;
+  }
+
+  let body = req.body;
+  if (!body || typeof body === "string") {
+    try { body = JSON.parse(body || "{}"); } catch (e) { res.status(400).json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
+  }
+  if (!Array.isArray(body) && typeof (body && body.method) === "string" && body.method.startsWith("notifications/")) {
+    res.status(202).end();
+    return;
+  }
+  try {
+    if (Array.isArray(body)) res.status(200).json(await Promise.all(body.map(handleRpc)));
+    else res.status(200).json(await handleRpc(body));
+  } catch (err) {
+    res.status(500).json({ jsonrpc: "2.0", id: (body && body.id) || null, error: { code: -32000, message: err.message } });
+  }
+};
+
+module.exports._internal = { callTool, handleRpc, TOOLS };
