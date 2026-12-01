@@ -101,7 +101,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        group_by: { type: "string", enum: ["summary", "daily", "models", "recent"], default: "summary" },
+        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual"], default: "summary", description: "openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 30, description: "recent에서 돌려줄 건수" },
       },
     },
@@ -254,7 +254,7 @@ async function callTool(name, rawArgs, ctx) {
       server: SERVER_INFO,
       engines: {
         gemini: { apiKeyConfigured: !!(process.env.GEMINI_API_KEY || "").trim(), defaultImageModel: G.DEFAULT_IMAGE_MODEL, defaultMusicModel: G.DEFAULT_MUSIC_MODEL },
-        gpt: { apiKeyConfigured: O.directAvailable(), pricedModels: Object.keys(O.GPT_PRICES) },
+        gpt: { apiKeyConfigured: O.directAvailable(), adminKeyConfigured: O.adminAvailable(), pricedModels: Object.keys(O.GPT_PRICES) },
       },
       usageLog: { configured: U.configured(), maxRows: U.MAX_ROWS },
       blobConfigured: S.blobConfigured(),
@@ -266,8 +266,21 @@ async function callTool(name, rawArgs, ctx) {
   }
 
   if (name === "media_usage") {
-    const by = ["summary", "daily", "models", "recent"].includes(args.group_by) ? args.group_by : "summary";
-    const out = await U.report(by, { limit: args.limit });
+    const by = ["summary", "daily", "models", "recent", "openai_actual"].includes(args.group_by) ? args.group_by : "summary";
+    let out;
+    if (by === "openai_actual") {
+      const k = new Date(Date.now() + 9 * 3600000), y = k.getUTCFullYear(), m = k.getUTCMonth();
+      const start = Math.floor(Date.UTC(y, m - 1, 1) / 1000);
+      const items = await O.fetchOrgCosts(start);
+      const month = k.toISOString().slice(0, 7);
+      const r4 = (v) => Math.round(v * 10000) / 10000;
+      const monthTotal = items.filter((x) => x.date.slice(0, 7) === month).reduce((a, x) => a + x.usd, 0);
+      const prevMonth = new Date(Date.UTC(y, m - 1, 1)).toISOString().slice(0, 7);
+      const prevTotal = items.filter((x) => x.date.slice(0, 7) === prevMonth).reduce((a, x) => a + x.usd, 0);
+      out = { meta: { 기준: "OpenAI 조직 Costs API 실제 청구액(USD, UTC 날짜, 조직 전체 — 이미지 외 사용 포함, 반영 지연 있음)", 이번달: month, "이번 달 합계(USD)": r4(monthTotal), 지난달: prevMonth, "지난달 합계(USD)": r4(prevTotal) },
+        rows: items.map((x) => ({ 날짜: x.date, 항목: x.line_item, "청구액(USD)": r4(x.usd), 월: x.date.slice(0, 7) })).sort((a, b) => (a.날짜 < b.날짜 ? -1 : a.날짜 > b.날짜 ? 1 : 0)) };
+      out.rows.unshift({ 날짜: "", 항목: "(이번 달 합계)", "청구액(USD)": r4(monthTotal), 월: month });
+    } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
     const cols = rows.length ? Object.keys(rows[0]) : [];
     const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, 비용은 추정)`];
