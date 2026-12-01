@@ -27,13 +27,13 @@ async function rpc(body, { url = "/api/mcp", headers = {} } = {}) {
   ok(r.code === 202, `알림 202 → ${r.code}`);
   r = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/list" });
   ok(r.body.result.tools.length === 3, `tools/list ${r.body.result.tools.map((t) => t.name).join(", ")}`);
-  r = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "gemini_generate_image", arguments: { prompt: "" } } });
+  r = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "media_generate_image", arguments: { prompt: "" } } });
   ok(r.body.result.isError && /prompt/.test(r.body.result.content[0].text), `빈 prompt 안내: ${r.body.result.content[0].text}`);
-  r = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "gemini_generate_music", arguments: { prompt: "x", model: "lyria-3-clip-preview", format: "wav" } } });
+  r = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "media_generate_music", arguments: { prompt: "x", model: "lyria-3-clip-preview", format: "wav" } } });
   ok(r.body.result.isError && /WAV/.test(r.body.result.content[0].text), `클립 WAV 안내: ${r.body.result.content[0].text}`);
-  r = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "gemini_generate_image", arguments: { prompt: "x", reference_images: "[\"ftp://x\"]" } } });
+  r = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "media_generate_image", arguments: { prompt: "x", engine: "gemini", reference_images: "[\"ftp://x\"]" } } });
   ok(r.body.result.isError && /http/.test(r.body.result.content[0].text), `참조 주소 형식 안내(문자열 배열 인자): ${r.body.result.content[0].text}`);
-  r = await rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "gemini_media_status", arguments: {} } });
+  r = await rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "media_status", arguments: {} } });
   console.log(r.body.result.content[0].text);
 
   const fs = require("fs");
@@ -43,7 +43,7 @@ async function rpc(body, { url = "/api/mcp", headers = {} } = {}) {
   if (fs.existsSync("/home/claude/test_out/nb21_0.jpg")) console.log("jpeg 크기", G.imageDims(fs.readFileSync("/home/claude/test_out/nb21_0.jpg")));
 
   if (process.argv[2] === "image") {
-    r = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "gemini_generate_image", arguments: { prompt: "A simple flat icon of a blue paper airplane, white background, no text.", model: "gemini-3.1-flash-lite-image", aspect_ratio: "4:3", image_size: "2K" } } });
+    r = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "media_generate_image", arguments: { prompt: "A simple flat icon of a blue paper airplane, white background, no text.", model: "gemini-3.1-flash-lite-image", aspect_ratio: "4:3", image_size: "2K" } } });
     console.log(r.body.result.content.map((c) => (c.type === "text" ? c.text : `[${c.type} ${c.mimeType} ${c.data.length} b64]`)).join("\n"));
   }
 })().catch((e) => { console.error(e); process.exit(1); });
