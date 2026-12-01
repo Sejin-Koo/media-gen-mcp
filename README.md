@@ -13,10 +13,11 @@
 
 ### 엔진 자동 선택(`engine=auto`)
 
-1. 참조 이미지 편집·4K·구글 검색 참고·GPT 경로 미설정 → gemini
+1. 4K·구글 검색 참고·GPT 경로 미설정(참조 편집은 OPENAI_API_KEY 필요) → gemini
 2. GPT가 그대로 못 내는 화면비·해상도(1:1·3:2·2:3, 1K·2K 1:1 밖) → gemini
-3. 프롬프트에 글자(따옴표)·도식·아이콘·로고·차트 등 → gpt
-4. 그 밖(사진풍·일반) → gemini
+3. 참조 이미지 2장 이상(합성·일관성) → gemini, 1장(부분 수정) → gpt(/images/edits)
+4. 프롬프트에 글자(따옴표)·도식·아이콘·로고·차트 등 → gpt
+5. 그 밖(사진풍·일반) → gemini
 
 사용자가 엔진을 지정하면 그대로 따르되, 그 엔진이 못 하는 조건이면 gemini로 만들고 이유를 결과에 적는다.
 
@@ -30,8 +31,8 @@
 | 이름 | 내용 |
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio API 키(결제 등록 필요 — 이미지·Lyria 모두 무료 등급 없음) |
-| `OPENAI_API_KEY` | (선택) 있으면 OpenAI Images API를 직접 부른다 |
-| `OPENAI_IMAGE_MCP_URL` | `OPENAI_API_KEY`가 없을 때 대신 부르는 기존 openai-image-mcp 주소(`?k=` 포함) |
+| `OPENAI_API_KEY` | 있으면 OpenAI Images API를 직접 부른다(편집 포함). 2026-12-01 등록 |
+| `OPENAI_IMAGE_MCP_URL` | `OPENAI_API_KEY`가 없을 때만 쓰는 예비 경로(기존 openai-image-mcp, `?k=` 포함). 키가 있으면 쓰이지 않음 |
 | `BLOB_READ_WRITE_TOKEN` | Vercel Blob 저장소를 프로젝트에 연결하면 자동 생성 |
 | `MEDIA_RETENTION_DAYS` | 보존기간(일), 기본 30 |
 | `CRON_SECRET` | 정리 작업 호출 확인값(Vercel Cron이 Authorization 헤더로 보냄) |

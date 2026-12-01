@@ -49,8 +49,8 @@ const TOOLS = [
     description:
       "이미지를 만들거나 참조 이미지를 고친다. 엔진 두 가지를 한 도구로 쓴다. " +
       "사용자가 'GPT로'·'구글로'처럼 지정하면 engine에 그대로 넣는다. 지정이 없으면 용도로 고른다: " +
-      "engine=gpt — 이미지 안에 글자가 들어가는 그림, 도식·인포그래픽·아이콘·로고. " +
-      "engine=gemini — 사진 같은 이미지, 2K·4K 고해상도, 16:9·21:9 같은 와이드 비율, 참조 이미지 편집·여러 장 일관성(같은 인물·제품). " +
+      "engine=gpt — 이미지 안에 글자가 들어가는 그림, 도식·인포그래픽·아이콘·로고, 이미지 한 장의 부분 수정. " +
+      "engine=gemini — 사진 같은 이미지, 2K·4K 고해상도, 16:9·21:9 같은 와이드 비율, 참조 이미지 여러 장 합성·일관성(같은 인물·제품). " +
       "두 조건이 겹치면(예: 16:9 도식) 화면비·해상도·참조 이미지 조건이 우선해 gemini로 만든다(gemini도 한글 글자를 그린다). 애매하면 engine=auto(서버가 같은 규칙으로 고르고 고른 이유를 돌려준다). " +
       "결과 파일은 보존기간(기본 30일) 동안 내려받을 수 있는 주소로 저장되고, 1.5MB 이하면 이미지도 함께 돌려준다. 어느 엔진으로 만들었는지 결과에 적혀 있으니 답변에 밝힌다. " +
       "과금 API(호출 1회 = 실제 비용).",
@@ -61,7 +61,7 @@ const TOOLS = [
         engine: { type: "string", enum: ["auto", "gpt", "gemini"], default: "auto", description: "auto=용도 규칙으로 서버가 선택, gpt=OpenAI GPT Image, gemini=Google Nano Banana." },
         aspect_ratio: { type: "string", enum: G.ASPECT_RATIOS, default: "1:1", description: "화면비. PPT 슬라이드 16:9, 세로 포스터 3:4·9:16. GPT는 1:1·3:2·2:3만 그대로 내고 나머지는 가까운 비율로 바꾼다." },
         image_size: { type: "string", enum: G.IMAGE_SIZES, default: "1K", description: "해상도(1K≈1,000~1,400px, 2K≈2,000~2,750px, 4K≈5,500px — 4K는 gemini만). 높을수록 비싸다." },
-        reference_images: { type: "array", items: { type: "string" }, description: "참조·편집할 이미지의 http(s) 주소(최대 14장, 장당 7MB). 이 도구가 앞서 돌려준 주소를 넣으면 이어서 고칠 수 있다. 참조 이미지는 gemini로 처리한다." },
+        reference_images: { type: "array", items: { type: "string" }, description: "참조·편집할 이미지의 http(s) 주소(최대 14장, 장당 7MB). 이 도구가 앞서 돌려준 주소를 넣으면 이어서 고칠 수 있다. auto에서 1장이면 gpt 부분 수정, 2장 이상이면 gemini 합성." },
         gemini_model: { type: "string", enum: Object.keys(G.IMAGE_MODELS), default: G.DEFAULT_IMAGE_MODEL, description: `gemini 모델. ${IMAGE_MODEL_DESC}. 시안·대량은 lite, 최고 품질은 pro.` },
         gpt_model: { type: "string", enum: O.GPT_MODELS, default: "gpt-image-2", description: "gpt 모델." },
         quality: { type: "string", enum: O.GPT_QUALITY, default: "medium", description: "gpt 품질(low가 가장 싸고 빠름)." },
@@ -116,20 +116,23 @@ const TEXTY = /["“”'‘’「」『』]|도식|다이어그램|인포그래�
 // 엔진 고르기 — 사용자가 지정한 값이 우선, 단 GPT가 할 수 없는 조건은 gemini로 돌리고 이유를 남긴다.
 function chooseEngine(args) {
   const asked = ["gpt", "gemini"].includes(args.engine) ? args.engine : "auto";
-  const gptOk = O.openaiAvailable();
   const gs = O.gptSizeFor(args.aspect_ratio || "1:1", args.image_size || "1K");
+  const nRef = args.reference_images.length;
   const needGemini = [];
-  if (args.reference_images.length) needGemini.push("참조 이미지 편집");
+  if (nRef && !O.directAvailable()) needGemini.push("참조 이미지 편집(GPT 직접 키 없음)");
+  if (nRef > 16) needGemini.push("참조 이미지 16장 초과");
   if (args.image_size === "4K") needGemini.push("4K 해상도");
   if (args.google_search === true) needGemini.push("구글 검색 참고");
-  if (!gptOk) needGemini.push("GPT 경로 미설정");
+  if (!O.openaiAvailable()) needGemini.push("GPT 경로 미설정");
   if (asked === "gemini") return { engine: "gemini", reason: "지정(gemini)" };
   if (asked === "gpt") {
-    if (needGemini.length) return { engine: "gemini", reason: `gpt로 지정했지만 ${needGemini.join("·")}은(는) 이 서버의 gpt 경로가 못 해서 gemini로 만듦` };
+    if (needGemini.length) return { engine: "gemini", reason: `gpt로 지정했지만 ${needGemini.join("·")}은(는) gpt 경로가 못 해서 gemini로 만듦` };
     return { engine: "gpt", reason: "지정(gpt)" };
   }
   if (needGemini.length) return { engine: "gemini", reason: `자동 — ${needGemini.join("·")}` };
   if (!gs.exact) return { engine: "gemini", reason: `자동 — 화면비 ${args.aspect_ratio || "1:1"}·${args.image_size || "1K"}는 gemini가 그대로 냄` };
+  if (nRef > 1) return { engine: "gemini", reason: "자동 — 참조 이미지 여러 장(합성·일관성)" };
+  if (nRef === 1) return { engine: "gpt", reason: "자동 — 이미지 한 장 부분 수정" };
   if (TEXTY.test(String(args.prompt || ""))) return { engine: "gpt", reason: "자동 — 글자·도식류 그림" };
   return { engine: "gemini", reason: "자동 — 일반·사진풍 그림" };
 }
@@ -152,7 +155,13 @@ async function callTool(name, rawArgs) {
     let r, label, model, dims, priceUsd = null, extra = [];
     if (pick.engine === "gpt") {
       const gs = O.gptSizeFor(args.aspect_ratio || "1:1", args.image_size || "1K");
-      r = await O.generateOpenAIImage({ prompt, model: args.gpt_model, size: gs.size, quality: args.quality, output_format: "png" });
+      let refs = [];
+      if (args.reference_images.length) {
+        const inl = await G.fetchReferenceImages(args.reference_images, 16);
+        refs = inl.map((x) => ({ mime: x.inline_data.mime_type, buffer: Buffer.from(x.inline_data.data, "base64") }));
+      }
+      r = await O.generateOpenAIImage({ prompt, model: args.gpt_model, size: gs.size, quality: args.quality, output_format: "png", refs });
+      if (refs.length) extra.push(`참조 이미지 ${refs.length}장 사용`);
       label = "OpenAI GPT Image"; model = r.model; dims = G.imageDims(r.buffer);
       if (!gs.exact) extra.push(`GPT는 ${args.aspect_ratio}·${args.image_size}를 그대로 낼 수 없어 ${gs.size}로 만들었습니다.`);
       extra.push(`품질 ${r.quality} · 경로 ${r.route}`);
