@@ -32,7 +32,7 @@
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio API 키(결제 등록 필요 — 이미지·Lyria 모두 무료 등급 없음) |
 | `OPENAI_API_KEY` | 있으면 OpenAI Images API를 직접 부른다(편집 포함). 2026-12-01 등록 |
-| `OPENAI_IMAGE_MCP_URL` | `OPENAI_API_KEY`가 없을 때만 쓰는 예비 경로(기존 openai-image-mcp, `?k=` 포함). 키가 있으면 쓰이지 않음 |
+| `KV_REST_API_URL`·`KV_REST_API_TOKEN` | 사용 기록 저장소(Upstash Redis `agent-relay-usage`를 접두어 KV로 연결하면 자동). 키 `media:log`에 최근 5,000건만 남김 |
 | `BLOB_READ_WRITE_TOKEN` | Vercel Blob 저장소를 프로젝트에 연결하면 자동 생성 |
 | `MEDIA_RETENTION_DAYS` | 보존기간(일), 기본 30 |
 | `CRON_SECRET` | 정리 작업 호출 확인값(Vercel Cron이 Authorization 헤더로 보냄) |
@@ -45,3 +45,11 @@ npm install
 GEMINI_API_KEY=... node scripts/smoketest.js          # 과금 없음
 GEMINI_API_KEY=... node scripts/smoketest.js image    # 실제 생성 1회(약 $0.034)
 ```
+
+## 사용량 기록 (2026-12-01)
+
+생성 호출마다(성공·실패) 회사·모델·크기·토큰 사용량·추정 비용·호출 키 이름을 Redis 목록 `media:log`에 한 줄씩 남기고, `media_usage` 도구가 모아 보여 준다(운영 현황 대시보드의 '이미지·음원 생성 사용량' 카드가 이 도구를 부름).
+
+- 비용은 추정이다. GPT는 응답의 토큰 사용량 × 공개 단가(`lib/openai.js` `GPT_PRICES` — 단가를 확인한 모델만), Gemini 이미지·음원은 1장·1곡 정가표(`lib/gemini.js`). 실패 호출은 0으로 센다.
+- 실제 청구액은 OpenAI·Google 결제 화면이 기준이다. OpenAI는 관리자 키(api.usage.read)가 있어야 API로 실제 비용을 읽을 수 있고, Gemini API는 실제 청구액을 읽는 API가 없다.
+- 용량: 최근 5,000건만 남는다(약 1.5MB 이하).

@@ -2,14 +2,16 @@
 // 새 생성 API는 lib/<회사>.js 하나와 환경변수만 더하면 된다(커넥터 재등록 불필요).
 // Vercel 서버리스 함수, 커스텀 JSON-RPC 핸들러(무상태). 구조는 openai-image-mcp와 같다.
 // 엔드포인트: POST /api/mcp?k=<게이트키>
-// 환경변수: GEMINI_API_KEY, OPENAI_API_KEY 또는 OPENAI_IMAGE_MCP_URL, BLOB_READ_WRITE_TOKEN(Blob 연결 시 자동), MEDIA_RETENTION_DAYS(기본 30),
+// 환경변수: GEMINI_API_KEY, OPENAI_API_KEY, BLOB_READ_WRITE_TOKEN(Blob 연결 시 자동), MEDIA_RETENTION_DAYS(기본 30),
+//          KV_REST_API_URL·KV_REST_API_TOKEN(사용 기록 — agent-relay-usage Redis 연결 시 자동),
 //          MCP_GATE_KEYS, MCP_GATE_MODE
 
 const G = require("../lib/gemini");
 const S = require("../lib/store");
 const O = require("../lib/openai");
+const U = require("../lib/usage");
 
-const SERVER_INFO = { name: "media-gen-mcp", version: "1.1.0" };
+const SERVER_INFO = { name: "media-gen-mcp", version: "1.2.0" };
 const INLINE_IMAGE_MAX = 1.5 * 1024 * 1024; // 이보다 큰 이미지는 링크로만 준다(응답 크기 보호)
 
 const GATE_KEYS = (process.env.MCP_GATE_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -90,6 +92,21 @@ const TOOLS = [
     },
   },
   {
+    name: "media_usage",
+    title: "미디어 생성 사용량·추정 비용",
+    description:
+      "이 서버로 만든 이미지·음원의 호출 수와 추정 비용을 돌려준다(운영 현황 대시보드용, 조회만 함). " +
+      "group_by: summary=이번 달(한국시간) 회사별(OpenAI·Google Gemini) 호출·실패·추정 비용·월말 추정, daily=지난달 1일부터 날짜×회사, models=이번 달 회사×모델, recent=최근 호출 한 건씩(limit, 기본 30). " +
+      "비용은 추정이다 — GPT는 응답의 토큰 사용량×공개 단가, Gemini는 1장·1곡 정가표. 실제 청구액은 각 회사 결제 화면이 기준. 기록은 2026-12-01 사용량 기록 배포 이후분, 최근 5,000건까지.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_by: { type: "string", enum: ["summary", "daily", "models", "recent"], default: "summary" },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 30, description: "recent에서 돌려줄 건수" },
+      },
+    },
+  },
+  {
     name: "media_status",
     title: "미디어 생성 서버 상태",
     description: "엔진별 키·경로 설정 여부, 파일 저장소·보존기간, 지금 쓸 수 있는 Gemini 이미지·음원 모델, 저장된 파일 수·용량을 돌려준다(비밀값은 돌려주지 않음). 생성이 실패할 때 먼저 부른다.",
@@ -146,13 +163,15 @@ async function saveOrNote(buffer, opts) {
   catch (e) { return { saved: false, reason: `파일 저장 실패: ${e.message}` }; }
 }
 
-async function callTool(name, rawArgs) {
+async function callTool(name, rawArgs, ctx) {
   const args = normalizeArgs(rawArgs);
+  ctx = ctx || {};
   if (name === "media_generate_image") {
     const prompt = String(args.prompt || "").trim();
     if (!prompt) throw new Error("prompt는 필수입니다.");
     const pick = chooseEngine(args);
     let r, label, model, dims, priceUsd = null, extra = [];
+    try {
     if (pick.engine === "gpt") {
       const gs = O.gptSizeFor(args.aspect_ratio || "1:1", args.image_size || "1K");
       let refs = [];
@@ -173,6 +192,22 @@ async function callTool(name, rawArgs) {
       if (r.sizeNote) extra.push(r.sizeNote);
       if (r.modelText) extra.push(`모델 메모: ${r.modelText.slice(0, 500)}`);
     }
+    } catch (e) {
+      await U.logCall({ engine: pick.engine, kind: "image", model: pick.engine === "gpt" ? (args.gpt_model || "gpt-image-2") : (args.gemini_model || G.DEFAULT_IMAGE_MODEL), size: args.image_size || "1K", ok: false, cost: 0, basis: "실패", caller: ctx.caller, err: e.message });
+      throw e;
+    }
+    if (pick.engine === "gpt") priceUsd = r.costUsd;
+    {
+      const u = r.usage || {};
+      await U.logCall({
+        engine: pick.engine, kind: "image", model, size: pick.engine === "gpt" ? `${r.size}·${r.quality}` : `${r.imageSize}·${r.aspectRatio}`, ok: true,
+        cost: priceUsd == null ? null : priceUsd,
+        basis: pick.engine === "gpt" ? (priceUsd == null ? "단가 미확인" : "토큰×단가") : "정가표",
+        tin: pick.engine === "gpt" ? (u.input_tokens != null ? u.input_tokens : null) : (u.promptTokenCount != null ? u.promptTokenCount : null),
+        tout: pick.engine === "gpt" ? (u.output_tokens != null ? u.output_tokens : null) : (u.candidatesTokenCount != null ? u.candidatesTokenCount : null),
+        sec: Math.round(r.seconds * 10) / 10, caller: ctx.caller,
+      });
+    }
     const ext = r.mimeType === "image/png" ? "png" : r.mimeType === "image/webp" ? "webp" : "jpg";
     const saved = await saveOrNote(r.buffer, { kind: `image-${pick.engine}`, ext, contentType: r.mimeType });
     const lines = [
@@ -182,7 +217,7 @@ async function callTool(name, rawArgs) {
       ...extra,
       saved.saved ? `파일 주소: ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
       saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
-      pick.engine === "gemini" ? `예상 비용(공식 가격표 기준 추정): ${usd(priceUsd)}` : null,
+      pick.engine === "gemini" ? `예상 비용(공식 가격표 기준 추정): ${usd(priceUsd)}` : `예상 비용(토큰 사용량 × 공개 단가 추정): ${usd(priceUsd)}`,
     ].filter(Boolean);
     const content = [{ type: "text", text: lines.join("\n") }];
     if (r.buffer.length <= INLINE_IMAGE_MAX) content.push({ type: "image", data: r.buffer.toString("base64"), mimeType: r.mimeType });
@@ -191,7 +226,16 @@ async function callTool(name, rawArgs) {
   }
 
   if (name === "media_generate_music") {
-    const r = await G.generateMusic(args);
+    let r;
+    try { r = await G.generateMusic(args); }
+    catch (e) {
+      await U.logCall({ engine: "lyria", kind: "music", model: args.model || G.DEFAULT_MUSIC_MODEL, size: String(args.format || "mp3"), ok: false, cost: 0, basis: "실패", caller: ctx.caller, err: e.message });
+      throw e;
+    }
+    {
+      const u = r.usage || {};
+      await U.logCall({ engine: "lyria", kind: "music", model: r.model, size: `${r.ext}${r.durationSec != null ? "·" + Math.round(r.durationSec) + "초" : ""}`, ok: true, cost: r.priceUsd, basis: "정가표", tin: u.promptTokenCount != null ? u.promptTokenCount : null, tout: u.candidatesTokenCount != null ? u.candidatesTokenCount : null, sec: r.seconds, caller: ctx.caller });
+    }
     const saved = await saveOrNote(r.buffer, { kind: "music", ext: r.ext, contentType: r.mimeType });
     const mm = r.durationSec != null ? `${Math.floor(r.durationSec / 60)}분 ${Math.round(r.durationSec % 60)}초` : "확인 안 됨";
     const lines = [
@@ -210,8 +254,9 @@ async function callTool(name, rawArgs) {
       server: SERVER_INFO,
       engines: {
         gemini: { apiKeyConfigured: !!(process.env.GEMINI_API_KEY || "").trim(), defaultImageModel: G.DEFAULT_IMAGE_MODEL, defaultMusicModel: G.DEFAULT_MUSIC_MODEL },
-        gpt: { directKeyConfigured: O.directAvailable(), proxyConfigured: !!(process.env.OPENAI_IMAGE_MCP_URL || "").trim(), route: O.directAvailable() ? "direct" : O.openaiAvailable() ? "openai-image-mcp 경유" : "미설정" },
+        gpt: { apiKeyConfigured: O.directAvailable(), pricedModels: Object.keys(O.GPT_PRICES) },
       },
+      usageLog: { configured: U.configured(), maxRows: U.MAX_ROWS },
       blobConfigured: S.blobConfigured(),
       retentionDays: S.retentionDays(),
     };
@@ -220,11 +265,24 @@ async function callTool(name, rawArgs) {
     return { content: [{ type: "text", text: JSON.stringify(status, null, 2) }], isError: false };
   }
 
+  if (name === "media_usage") {
+    const by = ["summary", "daily", "models", "recent"].includes(args.group_by) ? args.group_by : "summary";
+    const out = await U.report(by, { limit: args.limit });
+    const rows = out.rows || [];
+    const cols = rows.length ? Object.keys(rows[0]) : [];
+    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, 비용은 추정)`];
+    if (cols.length) {
+      md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
+      rows.slice(0, 60).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
+    } else md.push("기록 없음");
+    return { content: [{ type: "text", text: md.join("\n") }], structuredContent: Object.assign({ group_by: by }, out), isError: false };
+  }
+
   const err = new Error(`알 수 없는 도구입니다: ${name}`);
   throw err;
 }
 
-async function handleRpc(payload) {
+async function handleRpc(payload, ctx) {
   const { id = null, method, params } = payload || {};
   switch (method) {
     case "initialize":
@@ -237,7 +295,7 @@ async function handleRpc(payload) {
       const name = params && params.name;
       if (!TOOLS.some((t) => t.name === name)) return { jsonrpc: "2.0", id, error: { code: -32602, message: `알 수 없는 도구입니다: ${name}` } };
       try {
-        return { jsonrpc: "2.0", id, result: await callTool(name, (params && params.arguments) || {}) };
+        return { jsonrpc: "2.0", id, result: await callTool(name, (params && params.arguments) || {}, ctx) };
       } catch (e) {
         console.log(`[tool] ${name} failed: ${e.message}`);
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `실패: ${e.message}` }], isError: true } };
@@ -255,11 +313,13 @@ module.exports = async (req, res) => {
   if (req.method === "OPTIONS") { res.status(204).end(); return; }
 
   // ─── 접근 게이트(sys-mcp-gatekey 2-2) — 호출 1회가 곧 과금이라 기본 차단 ───
+  let caller = "(none)";
   {
     let gk = (req.query && req.query.k) || null;
     if (!gk) { try { gk = new URL(req.url, "http://localhost").searchParams.get("k"); } catch (e) { gk = null; } }
     const allowed = GATE_KEYS.length === 0 || (!!gk && GATE_KEYS.includes(gk));
-    console.log(`[gate] mode=${GATE_MODE} caller=${keyLabel(gk)} allowed=${allowed}`);
+    caller = keyLabel(gk);
+    console.log(`[gate] mode=${GATE_MODE} caller=${caller} allowed=${allowed}`);
     if (!allowed && GATE_MODE === "enforce") {
       res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "접근 권한이 없습니다. 발급받은 게이트키가 포함된 주소(…/api/mcp?k=<발급키>)로 호출하세요." } });
       return;
@@ -284,8 +344,8 @@ module.exports = async (req, res) => {
     return;
   }
   try {
-    if (Array.isArray(body)) res.status(200).json(await Promise.all(body.map(handleRpc)));
-    else res.status(200).json(await handleRpc(body));
+    if (Array.isArray(body)) res.status(200).json(await Promise.all(body.map((b) => handleRpc(b, { caller }))));
+    else res.status(200).json(await handleRpc(body, { caller }));
   } catch (err) {
     res.status(500).json({ jsonrpc: "2.0", id: (body && body.id) || null, error: { code: -32000, message: err.message } });
   }
