@@ -303,7 +303,9 @@ async function callTool(name, rawArgs, ctx) {
         if (perDay > 0) runout = new Date(Date.now() + 9 * 3600000 + bal / perDay * 86400000).toISOString().slice(0, 10);
         out.meta["남은 충전 잔액(USD)"] = r4(bal);
         out.meta["잔액 기준"] = `${base.date} 시작 잔액 $${base.balance} + 이후 충전 $${r4(adds)} − 이후 실제 청구 $${r4(spent)}`;
-        out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", "청구액(USD)": r4(bal), 월: month, 비고: (runout ? `이번 달 하루 평균 $${r4(perDay)}로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · 기준 ${base.date} 잔액 $${base.balance}${adds ? ` + 충전 $${r4(adds)}` : ""}` });
+        // 충전액 합(막대의 세로선): 원장의 charge(과거 충전, 크레딧 금액) + 기준일 뒤 add
+        const charged = ledger.filter((x) => x.charge != null).reduce((a, x) => a + Number(x.charge), 0) + adds;
+        out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", "청구액(USD)": r4(bal), "충전액(USD)": charged ? r4(charged) : null, "누적 사용(USD)": charged ? r4(charged - bal) : null, 월: month, 비고: (runout ? `이번 달 하루 평균 $${r4(perDay)}로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · 기준 ${base.date} 잔액 $${base.balance}${adds ? ` + 충전 $${r4(adds)}` : ""}` });
       }
     } else if (by === "gemini_actual") {
       const k = new Date(Date.now() + 9 * 3600000), month = k.toISOString().slice(0, 7);
@@ -344,7 +346,7 @@ async function callTool(name, rawArgs, ctx) {
           const runout = perDay > 0 ? new Date(Date.now() + 9 * 3600000 + bal / perDay * 86400000).toISOString().slice(0, 10) : null;
           out.meta["남은 충전 잔액"] = Math.round(bal);
           out.meta["잔액 기준"] = basis;
-          out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", 금액: Math.round(bal), 통화: gl.currency || "KRW", 월: month, 상태: "정상", 환율: fx || null, 비고: (runout ? `이번 달 하루 평균(추정)으로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · ${basis}` });
+          out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", 금액: Math.round(bal), 충전액: Math.round(adds), "누적 사용": Math.round(adds - bal), 통화: gl.currency || "KRW", 월: month, 상태: "정상", 환율: fx || null, 비고: (runout ? `이번 달 하루 평균(추정)으로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · ${basis}` });
         }
       }
     } else out = await U.report(by, { limit: args.limit });
