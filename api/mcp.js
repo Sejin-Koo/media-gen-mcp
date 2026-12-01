@@ -10,6 +10,7 @@ const G = require("../lib/gemini");
 const S = require("../lib/store");
 const O = require("../lib/openai");
 const U = require("../lib/usage");
+const GB = require("../lib/gcpbilling");
 
 const SERVER_INFO = { name: "media-gen-mcp", version: "1.2.0" };
 const INLINE_IMAGE_MAX = 1.5 * 1024 * 1024; // 이보다 큰 이미지는 링크로만 준다(응답 크기 보호)
@@ -101,7 +102,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual"], default: "summary", description: "openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
+        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual"], default: "summary", description: "gemini_actual: Google Cloud 결제 내역 BigQuery 내보내기의 Gemini API 실제 청구액(지난달 1일부터 한국시간 날짜×SKU, 결제 통화 — 하루쯤 늦게 반영), openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 30, description: "recent에서 돌려줄 건수" },
       },
     },
@@ -253,7 +254,7 @@ async function callTool(name, rawArgs, ctx) {
     const status = {
       server: SERVER_INFO,
       engines: {
-        gemini: { apiKeyConfigured: !!(process.env.GEMINI_API_KEY || "").trim(), defaultImageModel: G.DEFAULT_IMAGE_MODEL, defaultMusicModel: G.DEFAULT_MUSIC_MODEL },
+        gemini: { apiKeyConfigured: !!(process.env.GEMINI_API_KEY || "").trim(), defaultImageModel: G.DEFAULT_IMAGE_MODEL, defaultMusicModel: G.DEFAULT_MUSIC_MODEL, billingExportConfigured: GB.configured() },
         gpt: { apiKeyConfigured: O.directAvailable(), adminKeyConfigured: O.adminAvailable(), pricedModels: Object.keys(O.GPT_PRICES) },
       },
       usageLog: { configured: U.configured(), maxRows: U.MAX_ROWS },
@@ -266,7 +267,7 @@ async function callTool(name, rawArgs, ctx) {
   }
 
   if (name === "media_usage") {
-    const by = ["summary", "daily", "models", "recent", "openai_actual"].includes(args.group_by) ? args.group_by : "summary";
+    const by = ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual"].includes(args.group_by) ? args.group_by : "summary";
     let out;
     if (by === "openai_actual") {
       const k = new Date(Date.now() + 9 * 3600000), y = k.getUTCFullYear(), m = k.getUTCMonth();
@@ -286,10 +287,26 @@ async function callTool(name, rawArgs, ctx) {
       out = { meta: { 기준: "OpenAI 조직 Costs API 실제 청구액(USD, UTC 날짜, 조직 전체 — 이미지 외 사용 포함, 반영 지연 있음)", 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month, "이번 달 합계(USD)": r4(monthTotal), 지난달: prevMonth, "지난달 합계(USD)": r4(prevTotal) },
         rows: items.map((x) => ({ 날짜: x.date, 항목: x.line_item, "청구액(USD)": r4(x.usd), 월: x.date.slice(0, 7) })).sort((a, b) => (a.날짜 < b.날짜 ? -1 : a.날짜 > b.날짜 ? 1 : 0)) };
       out.rows.unshift({ 날짜: "", 항목: "(이번 달 합계)", "청구액(USD)": r4(monthTotal), 월: month });
+    } else if (by === "gemini_actual") {
+      const k = new Date(Date.now() + 9 * 3600000), month = k.toISOString().slice(0, 7);
+      let cached = await U.cacheGet("gemini_costs"), res, fetchedAt, stale = null;
+      if (cached && cached.month === month && Date.now() - cached.at < 3600000) { res = cached.res; fetchedAt = cached.at; }
+      else {
+        try { res = await GB.fetchGeminiCosts(); fetchedAt = Date.now(); await U.cacheSet("gemini_costs", { month, at: fetchedAt, res }); }
+        catch (e) { if (!cached || cached.month !== month) throw e; res = cached.res; fetchedAt = cached.at; stale = e.message; }
+      }
+      const r2 = (v) => Math.round(v * 100) / 100;
+      const net = (x) => x.cost + x.credits;
+      const cur = res.rows.filter((x) => x.date.slice(0, 7) === month);
+      const currency = (res.rows[0] && res.rows[0].currency) || "";
+      const total = cur.reduce((a, x) => a + net(x), 0);
+      out = { meta: { 기준: "Google Cloud 결제 내역 BigQuery 내보내기(Standard usage cost) — Gemini API, 크레딧 차감 후, 한국시간 날짜, 하루쯤 늦게 반영", 상태: res.notReady ? "내보내기 데이터가 아직 없음(켠 뒤 첫 데이터까지 몇 시간~5일)" : "정상", 통화: currency, 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month, "이번 달 합계": r2(total) },
+        rows: [{ 날짜: "", 항목: "(이번 달 합계)", 금액: res.notReady ? null : r2(total), 통화: currency, 월: month, 상태: res.notReady ? "데이터 대기" : "정상" }]
+          .concat(res.rows.map((x) => ({ 날짜: x.date, 항목: x.sku, 금액: r2(net(x)), 통화: x.currency, 월: x.date.slice(0, 7), 상태: "정상" }))) };
     } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
     const cols = rows.length ? Object.keys(rows[0]) : [];
-    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : "비용은 추정"})`];
+    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : by === "gemini_actual" ? "Gemini 실제 청구액" : "비용은 추정"})`];
     if (cols.length) {
       md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
       rows.slice(0, 60).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
