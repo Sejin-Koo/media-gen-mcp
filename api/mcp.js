@@ -271,7 +271,14 @@ async function callTool(name, rawArgs, ctx) {
     let out;
     if (by === "openai_actual") {
       const k = new Date(Date.now() + 9 * 3600000), y = k.getUTCFullYear(), m = k.getUTCMonth();
-      const start = Math.floor(Date.UTC(y, m - 1, 1) / 1000);
+      // 선불 충전 잔액 원장(OPENAI_CREDIT_LEDGER, JSON): [{date:"YYYY-MM-DD"(UTC 하루 시작), balance:그날 시작 잔액}, {date, add:충전액}, …]
+      // 잔액 = 기준 잔액 + 그 뒤 충전액 − 기준일 이후 실제 청구액. 잔액 조회 API가 없어 이렇게 센다(자동 충전 꺼짐 — 사용자 확인 2026-12-01).
+      let ledger = [];
+      try { ledger = JSON.parse(process.env.OPENAI_CREDIT_LEDGER || "[]"); } catch (e) { ledger = []; }
+      const base = ledger.filter((x) => x.balance != null).sort((a, b) => (a.date < b.date ? 1 : -1))[0] || null;
+      let startMs = Date.UTC(y, m - 1, 1);
+      if (base && Date.parse(base.date + "T00:00:00Z") < startMs) startMs = Date.parse(base.date + "T00:00:00Z");
+      const start = Math.floor(startMs / 1000);
       // 1시간 캐시 — 대시보드를 열 때마다 OpenAI를 부르지 않고, 조회가 막히면 마지막 값을 쓴다
       let cached = await U.cacheGet("openai_costs"), items, fetchedAt, stale = null;
       if (cached && cached.start === start && Date.now() - cached.at < 3600000) { items = cached.items; fetchedAt = cached.at; }
@@ -287,6 +294,17 @@ async function callTool(name, rawArgs, ctx) {
       out = { meta: { 기준: "OpenAI 조직 Costs API 실제 청구액(USD, UTC 날짜, 조직 전체 — 이미지 외 사용 포함, 반영 지연 있음)", 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month, "이번 달 합계(USD)": r4(monthTotal), 지난달: prevMonth, "지난달 합계(USD)": r4(prevTotal) },
         rows: items.map((x) => ({ 날짜: x.date, 항목: x.line_item, "청구액(USD)": r4(x.usd), 월: x.date.slice(0, 7) })).sort((a, b) => (a.날짜 < b.날짜 ? -1 : a.날짜 > b.날짜 ? 1 : 0)) };
       out.rows.unshift({ 날짜: "", 항목: "(이번 달 합계)", "청구액(USD)": r4(monthTotal), 월: month });
+      if (base) {
+        const adds = ledger.filter((x) => x.add != null && x.date >= base.date).reduce((a, x) => a + Number(x.add), 0);
+        const spent = items.filter((x) => x.date >= base.date).reduce((a, x) => a + x.usd, 0);
+        const bal = Number(base.balance) + adds - spent;
+        const dom = k.getUTCDate(), perDay = monthTotal / dom;
+        let runout = null;
+        if (perDay > 0) runout = new Date(Date.now() + 9 * 3600000 + bal / perDay * 86400000).toISOString().slice(0, 10);
+        out.meta["남은 충전 잔액(USD)"] = r4(bal);
+        out.meta["잔액 기준"] = `${base.date} 시작 잔액 $${base.balance} + 이후 충전 $${r4(adds)} − 이후 실제 청구 $${r4(spent)}`;
+        out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", "청구액(USD)": r4(bal), 월: month, 비고: (runout ? `이번 달 하루 평균 $${r4(perDay)}로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · 기준 ${base.date} 잔액 $${base.balance}${adds ? ` + 충전 $${r4(adds)}` : ""}` });
+      }
     } else if (by === "gemini_actual") {
       const k = new Date(Date.now() + 9 * 3600000), month = k.toISOString().slice(0, 7);
       let cached = await U.cacheGet("gemini_costs"), res, fetchedAt, stale = null;
