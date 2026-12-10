@@ -1,6 +1,6 @@
 # media-gen-mcp
 
-이미지·음원 생성 API를 한 서버로 묶은 MCP 서버. 포니링크 기반기술사업부문.
+이미지·음원·음성·효과음 생성과 받아쓰기 API를 한 서버로 묶은 MCP 서버. 포니링크 기반기술사업부문.
 새 생성 API를 붙일 때는 `lib/<회사>.js` 하나와 Vercel 환경변수만 더한다 — 커넥터를 다시 등록할 필요가 없다.
 
 ## 도구
@@ -8,7 +8,12 @@
 | 도구 | 하는 일 |
 |---|---|
 | `media_generate_image` | 이미지 생성·편집. 엔진 `gpt`(OpenAI GPT Image)·`gemini`(Google Nano Banana 2.1 기본, 2 Lite·Pro)·`auto`. 화면비 14종, 해상도 512·1K·2K·4K |
-| `media_generate_music` | 음원 생성. Google Lyria 3.5(전곡·보컬·가사, 기본)·Lyria 3 Clip(30초)·Lyria 3 Pro(구형). MP3, WAV(3.5만) |
+| `media_generate_music` | 음원 생성. Google Lyria 3.5(전곡·보컬·가사, 기본)·Lyria 3 Clip(30초)·Lyria 3 Pro(구형). MP3, WAV(3.5만). `engine=elevenlabs`면 ElevenLabs Music(유료 플랜 전용 — 무료 플랜은 402) |
+| `media_generate_speech` | ElevenLabs 음성 합성. `text` 한 목소리 낭독, `dialogue` 여러 목소리 대화(최대 10목소리). 모델 eleven_v4(기본)·v4 turbo·v3·multilingual v2·flash v2.5. MP3·WAV |
+| `media_generate_sound_effect` | ElevenLabs 효과음 0.5~30초, 반복(loop) 가능. 길이를 정하면 1초 약 20크레딧, 안 정하면 약 100크레딧(2026-12-10 실측) |
+| `media_transcribe` | ElevenLabs Scribe 받아쓰기(공개 음성·영상 주소·유튜브) — 화자 구분·시각, 전문 .txt 저장 |
+| `media_list_voices` | ElevenLabs 목소리 찾기(`mine` 바로 쓸 수 있는 목소리 / `library` 공유 라이브러리 — 무료 플랜은 API로 못 씀) |
+| `media_usage` | 호출 수·추정 비용·차감 크레딧, 회사별 실제 청구액(`openai_actual`·`gemini_actual`), ElevenLabs 구독 크레딧(`elevenlabs_actual`) |
 | `media_status` | 엔진별 키·경로, 저장소·보존기간, 쓸 수 있는 Gemini 모델, 저장 파일 수·용량(비밀값 미반환) |
 
 ### 엔진 자동 선택(`engine=auto`)
@@ -32,6 +37,7 @@
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio API 키(결제 등록 필요 — 이미지·Lyria 모두 무료 등급 없음) |
 | `OPENAI_API_KEY` | 있으면 OpenAI Images API를 직접 부른다(편집 포함). 2026-12-01 등록 |
+| `ELEVENLABS_API_KEY` | ElevenLabs API 키(헤더 `xi-api-key`). 2026-12-10 등록, 무료 플랜(월 10,000크레딧·비상업·공개 시 표기) |
 | `KV_REST_API_URL`·`KV_REST_API_TOKEN` | 사용 기록 저장소(Upstash Redis `agent-relay-usage`를 접두어 KV로 연결하면 자동). 키 `media:log`에 최근 5,000건만 남김 |
 | `BLOB_READ_WRITE_TOKEN` | Vercel Blob 저장소를 프로젝트에 연결하면 자동 생성 |
 | `MEDIA_RETENTION_DAYS` | 보존기간(일), 기본 30 |
@@ -53,3 +59,10 @@ GEMINI_API_KEY=... node scripts/smoketest.js image    # 실제 생성 1회(약 $
 - 비용은 추정이다. GPT는 응답의 토큰 사용량 × 공개 단가(`lib/openai.js` `GPT_PRICES` — 단가를 확인한 모델만), Gemini 이미지·음원은 1장·1곡 정가표(`lib/gemini.js`). 실패 호출은 0으로 센다.
 - 실제 청구액은 OpenAI·Google 결제 화면이 기준이다. OpenAI는 관리자 키(api.usage.read)가 있어야 API로 실제 비용을 읽을 수 있고, Gemini API는 실제 청구액을 읽는 API가 없다.
 - 용량: 최근 5,000건만 남는다(약 1.5MB 이하).
+
+## ElevenLabs (2026-12-10)
+
+- 구독 크레딧제라 호출당 추가 비용은 0으로 기록하고, 응답 헤더 `character-cost`(차감 크레딧)를 사용 기록 `cr`에 남긴다.
+- 무료 플랜 실측: TTS·대화·효과음·받아쓰기 정상 / 음악 402 / 라이브러리 목소리 402(라이브러리에서 '저장'해 내 목록에 보여도 마찬가지).
+- 44.1kHz WAV는 Pro 이상 — `format=wav`면 44.1kHz를 먼저 시도하고 막히면 24kHz로 만든다.
+- 동시 요청 상한은 무료 2건(응답 헤더 `maximum-concurrent-requests`).

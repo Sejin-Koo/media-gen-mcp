@@ -26,7 +26,7 @@ async function rpc(body, { url = "/api/mcp", headers = {} } = {}) {
   r = await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
   ok(r.code === 202, `알림 202 → ${r.code}`);
   r = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/list" });
-  ok(r.body.result.tools.length === 3, `tools/list ${r.body.result.tools.map((t) => t.name).join(", ")}`);
+  ok(r.body.result.tools.length === 8, `tools/list ${r.body.result.tools.map((t) => t.name).join(", ")}`);
   r = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "media_generate_image", arguments: { prompt: "" } } });
   ok(r.body.result.isError && /prompt/.test(r.body.result.content[0].text), `빈 prompt 안내: ${r.body.result.content[0].text}`);
   r = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "media_generate_music", arguments: { prompt: "x", model: "lyria-3-clip-preview", format: "wav" } } });

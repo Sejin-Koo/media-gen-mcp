@@ -1,8 +1,8 @@
-// 미디어 생성 MCP 서버 — 이미지(OpenAI GPT Image·Google Nano Banana)·음원(Google Lyria)
+// 미디어 생성 MCP 서버 — 이미지(OpenAI GPT Image·Google Nano Banana)·음원(Google Lyria·ElevenLabs)·음성·효과음·받아쓰기(ElevenLabs)
 // 새 생성 API는 lib/<회사>.js 하나와 환경변수만 더하면 된다(커넥터 재등록 불필요).
 // Vercel 서버리스 함수, 커스텀 JSON-RPC 핸들러(무상태). 구조는 openai-image-mcp와 같다.
 // 엔드포인트: POST /api/mcp?k=<게이트키>
-// 환경변수: GEMINI_API_KEY, OPENAI_API_KEY, BLOB_READ_WRITE_TOKEN(Blob 연결 시 자동), MEDIA_RETENTION_DAYS(기본 30),
+// 환경변수: GEMINI_API_KEY, OPENAI_API_KEY, ELEVENLABS_API_KEY, BLOB_READ_WRITE_TOKEN(Blob 연결 시 자동), MEDIA_RETENTION_DAYS(기본 30),
 //          KV_REST_API_URL·KV_REST_API_TOKEN(사용 기록 — agent-relay-usage Redis 연결 시 자동),
 //          MCP_GATE_KEYS, MCP_GATE_MODE
 
@@ -11,8 +11,9 @@ const S = require("../lib/store");
 const O = require("../lib/openai");
 const U = require("../lib/usage");
 const GB = require("../lib/gcpbilling");
+const E = require("../lib/elevenlabs");
 
-const SERVER_INFO = { name: "media-gen-mcp", version: "1.2.0" };
+const SERVER_INFO = { name: "media-gen-mcp", version: "1.3.0" };
 const INLINE_IMAGE_MAX = 1.5 * 1024 * 1024; // 이보다 큰 이미지는 링크로만 준다(응답 크기 보호)
 
 const GATE_KEYS = (process.env.MCP_GATE_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -75,9 +76,9 @@ const TOOLS = [
   },
   {
     name: "media_generate_music",
-    title: "음원 생성 (Google Lyria)",
+    title: "음원 생성 (Google Lyria · ElevenLabs Music)",
     description:
-      "Google Lyria로 음악을 만든다. lyria-3.5는 보컬·가사가 있는 전곡(보통 1~3분, 길이는 프롬프트로 조절), lyria-3-clip-preview는 30초 클립(배경음·징글). " +
+      "음악을 만든다. engine=lyria(기본) 또는 elevenlabs(ElevenLabs Music — 유료 플랜 전용, 무료 플랜이면 402로 거절됨; 길이 3초~10분을 length_seconds로 정확히 지정, 가사 직접 지정 가능). Google Lyria로 음악을 만든다. lyria-3.5는 보컬·가사가 있는 전곡(보통 1~3분, 길이는 프롬프트로 조절), lyria-3-clip-preview는 30초 클립(배경음·징글). " +
       "가사는 따로 주지 않으면 모델이 만들고, 만든 가사를 함께 돌려준다. 연주곡이면 프롬프트에 'instrumental, no vocals'를 넣는다. " +
       "곡 구성은 [Intro] -> [Verse] -> [Chorus] -> [Outro]처럼 적을 수 있다. 특정 가수 목소리·기존 곡 가사는 안전 필터에 막힌다. " +
       "결과는 보존기간 동안 브라우저에서 바로 재생·내려받을 수 있는 MP3(또는 WAV) 주소로 준다. 생성에 30초~2분. 과금 API(전곡 약 $0.08, 클립 약 $0.04).",
@@ -88,8 +89,97 @@ const TOOLS = [
         model: { type: "string", enum: Object.keys(G.MUSIC_MODELS), default: G.DEFAULT_MUSIC_MODEL, description: "lyria-3.5=전곡(보컬·가사, WAV·참조 이미지 지원), lyria-3-clip-preview=30초 클립, lyria-3-pro-preview=전곡(구형)." },
         format: { type: "string", enum: ["mp3", "wav"], default: "mp3", description: "파일 형식. wav는 lyria-3.5만(용량이 약 10배)." },
         reference_images: { type: "array", items: { type: "string" }, description: "곡의 영감이 될 이미지 http(s) 주소(lyria-3.5만, 최대 10장)." },
+        engine: { type: "string", enum: ["lyria", "elevenlabs"], default: "lyria", description: "lyria=Google Lyria, elevenlabs=ElevenLabs Music(유료 플랜 필요)." },
+        elevenlabs_model: { type: "string", enum: E.MUSIC_MODELS, default: E.DEFAULT_MUSIC_MODEL, description: "engine=elevenlabs일 때 모델." },
+        length_seconds: { type: "number", minimum: 3, maximum: 600, description: "engine=elevenlabs일 때 곡 길이(초). 없으면 모델이 정한다." },
+        instrumental: { type: "boolean", default: false, description: "engine=elevenlabs일 때 반드시 연주곡으로." },
+        lyrics: { type: "string", description: "engine=elevenlabs일 때 쓸 가사." },
       },
       required: ["prompt"],
+    },
+  },
+  {
+    name: "media_generate_speech",
+    title: "음성 합성 (ElevenLabs — 낭독·여러 목소리 대화)",
+    description:
+      "ElevenLabs로 글을 사람 목소리로 읽은 음성 파일(MP3·WAV)을 만든다. 한 목소리 낭독은 text, 여러 사람 대화(팟캐스트·역할극)는 dialogue에 [{voice, text}]를 순서대로 넣는다(서로 다른 목소리 최대 10개). " +
+      "voice는 목소리 이름(예: Matilda, Brian, Alice) 또는 voice_id — 모르면 media_list_voices로 찾는다. 기본 목소리 Matilda. 다국어 모델이라 기본 목소리도 한국어를 읽는다. " +
+      "모델: eleven_v4(기본, 최신), eleven_v4_turbo·eleven_flash_v2_5(빠르고 크레딧 절반), eleven_v3([whispers]·[laughs] 같은 감정 태그), eleven_multilingual_v2. " +
+      "구독 크레딧을 쓴다(대략 글자 1자 = 1크레딧, 절반 모델은 0.5). 무료 플랜은 월 10,000크레딧·비상업 용도·공개 시 ElevenLabs 표기 필요, 라이브러리(공유) 목소리는 API로 못 쓴다. " +
+      "결과는 보존기간 동안 재생·내려받을 수 있는 주소로 준다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "읽을 글(한 목소리). dialogue를 주면 무시한다." },
+        dialogue: { type: "array", items: { type: "object", properties: { voice: { type: "string" }, text: { type: "string" } }, required: ["text"] }, description: "여러 목소리 대화. [{\"voice\":\"Brian\",\"text\":\"안녕하세요\"},{\"voice\":\"Alice\",\"text\":\"반갑습니다\"}]" },
+        voice: { type: "string", description: "text 낭독에 쓸 목소리 이름 또는 voice_id(기본 Matilda)." },
+        model: { type: "string", enum: Object.keys(E.TTS_MODELS), default: E.DEFAULT_TTS_MODEL, description: "음성 모델. dialogue는 eleven_v4·eleven_v3만." },
+        language_code: { type: "string", description: "언어 고정(ISO 639-1, 예: ko, en). 보통 비워 두면 글을 보고 고른다." },
+        speed: { type: "number", minimum: 0.7, maximum: 1.2, description: "말 빠르기(1.0 보통). text 낭독만." },
+        stability: { type: "number", minimum: 0, maximum: 1, description: "낮을수록 감정 폭이 크고, 높을수록 일정하다(기본 0.5). text 낭독만." },
+        similarity_boost: { type: "number", minimum: 0, maximum: 1, description: "원래 목소리를 얼마나 닮게(기본 0.75). text 낭독만." },
+        style: { type: "number", minimum: 0, maximum: 1, description: "말투 과장(기본 0). text 낭독만." },
+        format: { type: "string", enum: ["mp3", "wav"], default: "mp3", description: "wav는 44.1kHz(Pro 미만 요금제면 24kHz로 만든다)." },
+        seed: { type: "integer", description: "같은 값이면 비슷한 결과(보장 안 됨)." },
+      },
+    },
+  },
+  {
+    name: "media_generate_sound_effect",
+    title: "효과음 생성 (ElevenLabs)",
+    description:
+      "ElevenLabs로 설명한 효과음·환경음(문 닫는 소리, 박수, 빗소리, 알림음, 화면 전환음 등)을 만든다. 0.5~30초. " +
+      "duration_seconds를 주면 1초당 약 20크레딧, 비워 두면 모델이 길이를 정하고 약 100크레딧이 든다(2026-12-10 실측) — 길이를 정해 주는 편이 싸다. loop=true면 이어 붙여 반복 재생할 수 있게 만든다. 영어 설명이 더 정확하다. " +
+      "구독 크레딧을 쓴다(무료 플랜은 비상업 용도).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "만들 소리 설명(영어 권장, 예: 'glass shattering on concrete floor')." },
+        duration_seconds: { type: "number", minimum: 0.5, maximum: 30, description: "길이(초). 비우면 모델이 정한다." },
+        loop: { type: "boolean", default: false, description: "끊김 없이 반복되는 소리로." },
+        prompt_influence: { type: "number", minimum: 0, maximum: 1, description: "설명을 얼마나 그대로 따를지(기본 0.3, 높을수록 덜 다양함)." },
+        model: { type: "string", enum: E.SFX_MODELS, default: E.DEFAULT_SFX_MODEL, description: "효과음 모델." },
+        format: { type: "string", enum: ["mp3", "wav"], default: "mp3", description: "파일 형식." },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "media_transcribe",
+    title: "받아쓰기 (ElevenLabs Scribe — 음성·영상 → 글)",
+    description:
+      "음성·영상 파일 주소를 받아 글로 받아쓴다(화자 구분·시각 포함). 이 서버가 만든 음성 주소, 공개 파일 주소, 유튜브 주소를 넣을 수 있다(로그인이 필요한 주소는 안 됨). " +
+      "결과 전문은 .txt 파일 주소로도 준다. 회의록을 만들 때는 받아쓴 글을 바탕으로 정리한다. 구독 크레딧을 쓴다(2초 음성 1크레딧 실측).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source_url: { type: "string", description: "음성·영상 파일 또는 유튜브 등 동영상의 http(s) 주소." },
+        language_code: { type: "string", description: "언어(예: ko, en). 비우면 자동 판별." },
+        diarize: { type: "boolean", default: true, description: "화자 구분." },
+        num_speakers: { type: "integer", minimum: 1, maximum: 32, description: "최대 화자 수(알면 넣는다)." },
+        keyterms: { type: "array", items: { type: "string" }, description: "잘 알아듣게 할 고유명사·전문용어(예: 포니링크, 링크아이)." },
+        tag_audio_events: { type: "boolean", default: false, description: "(웃음)·(박수) 같은 소리 표시." },
+        model: { type: "string", enum: E.STT_MODELS, default: E.DEFAULT_STT_MODEL, description: "받아쓰기 모델." },
+      },
+      required: ["source_url"],
+    },
+  },
+  {
+    name: "media_list_voices",
+    title: "목소리 찾기 (ElevenLabs)",
+    description:
+      "media_generate_speech에 쓸 목소리를 찾는다(크레딧을 쓰지 않음). scope=mine(기본) — 계정에서 바로 쓸 수 있는 기본·내 목소리. scope=library — 공유 목소리 라이브러리 검색(한국어 원어민 목소리는 language=ko) — 무료 플랜은 API로 못 쓰고 유료 플랜이면 voice_id로 쓴다. 미리듣기 주소를 함께 준다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["mine", "library"], default: "mine", description: "mine=바로 쓸 수 있는 목소리, library=공유 라이브러리." },
+        search: { type: "string", description: "이름·설명·특징 검색어(예: calm, narration, news)." },
+        language: { type: "string", description: "언어 코드(예: ko, en)." },
+        gender: { type: "string", enum: ["male", "female", "neutral"], description: "성별." },
+        age: { type: "string", enum: ["young", "middle_aged", "old"], description: "연령대." },
+        use_case: { type: "string", description: "용도(library만, 예: narrative_story, conversational, informative_educational, advertisement)." },
+        page_size: { type: "integer", minimum: 1, maximum: 100, default: 30, description: "돌려줄 수." },
+      },
     },
   },
   {
@@ -98,11 +188,11 @@ const TOOLS = [
     description:
       "이 서버로 만든 이미지·음원의 호출 수와 추정 비용을 돌려준다(운영 현황 대시보드용, 조회만 함). " +
       "group_by: summary=이번 달(한국시간) 회사별(OpenAI·Google Gemini) 호출·실패·추정 비용·월말 추정, daily=지난달 1일부터 날짜×회사, models=이번 달 회사×모델, recent=최근 호출 한 건씩(limit, 기본 30). " +
-      "비용은 추정이다 — GPT는 응답의 토큰 사용량×공개 단가, Gemini는 1장·1곡 정가표. 실제 청구액은 각 회사 결제 화면이 기준. 기록은 2026-12-01 사용량 기록 배포 이후분, 최근 5,000건까지.",
+      "비용은 추정이다 — GPT는 응답의 토큰 사용량×공개 단가, Gemini는 1장·1곡 정가표, ElevenLabs는 구독 크레딧(추가 비용 0, 크레딧 열에 차감량). 실제 청구액은 각 회사 결제 화면이 기준. elevenlabs_actual=ElevenLabs 구독 등급·이번 주기 사용·남은 크레딧·초기화 시각. 기록은 2026-12-01 사용량 기록 배포 이후분, 최근 5,000건까지.",
     inputSchema: {
       type: "object",
       properties: {
-        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual"], default: "summary", description: "gemini_actual: Google Cloud 결제 내역 BigQuery 내보내기의 Gemini API 실제 청구액(지난달 1일부터 한국시간 날짜×SKU, 결제 통화 — 하루쯤 늦게 반영), openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
+        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual", "elevenlabs_actual"], default: "summary", description: "elevenlabs_actual: ElevenLabs 구독 크레딧(사용·한도·남은 양·다음 초기화 한국시간 — 크레딧을 쓰지 않는 조회), gemini_actual: Google Cloud 결제 내역 BigQuery 내보내기의 Gemini API 실제 청구액(지난달 1일부터 한국시간 날짜×SKU, 결제 통화 — 하루쯤 늦게 반영), openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 30, description: "recent에서 돌려줄 건수" },
       },
     },
@@ -110,7 +200,7 @@ const TOOLS = [
   {
     name: "media_status",
     title: "미디어 생성 서버 상태",
-    description: "엔진별 키·경로 설정 여부, 파일 저장소·보존기간, 지금 쓸 수 있는 Gemini 이미지·음원 모델, 저장된 파일 수·용량을 돌려준다(비밀값은 돌려주지 않음). 생성이 실패할 때 먼저 부른다.",
+    description: "엔진별 키·경로 설정 여부(ElevenLabs는 구독 등급·남은 크레딧 포함), 파일 저장소·보존기간, 지금 쓸 수 있는 Gemini 이미지·음원 모델, 저장된 파일 수·용량을 돌려준다(비밀값은 돌려주지 않음). 생성이 실패할 때 먼저 부른다.",
     inputSchema: { type: "object", properties: {} },
   },
 ];
@@ -162,6 +252,27 @@ function usd(n) {
 async function saveOrNote(buffer, opts) {
   try { return await S.saveMedia(buffer, opts); }
   catch (e) { return { saved: false, reason: `파일 저장 실패: ${e.message}` }; }
+}
+
+// ElevenLabs 호출 기록 — 구독 크레딧이라 호출당 추가 비용은 0으로 적고, 차감 크레딧은 cr에 남긴다.
+async function logEleven(rec) {
+  await U.logCall(Object.assign({ engine: "elevenlabs", cost: 0, basis: rec.ok ? "구독 크레딧" : "실패" }, rec, { cr: rec.credits != null ? rec.credits : null, credits: undefined }));
+}
+
+// 음성·효과음·음원 결과 공통 응답
+async function audioResult(r, { title, kind, extra }) {
+  const saved = await saveOrNote(r.buffer, { kind, ext: r.ext, contentType: r.mimeType });
+  const d = r.durationSec;
+  const lines = [
+    title,
+    `길이: ${d != null ? (d >= 60 ? `${Math.floor(d / 60)}분 ${Math.round(d % 60)}초` : `${Math.round(d * 10) / 10}초`) + (r.ext === "mp3" ? "(추정)" : "") : "확인 안 됨"} · ${r.ext.toUpperCase()} · ${Math.round(r.buffer.length / 1024)}KB · 생성 ${Math.round(r.seconds * 10) / 10}초`,
+    ...(extra || []).filter(Boolean),
+    r.formatNote || null,
+    saved.saved ? `파일 주소(브라우저에서 바로 재생): ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
+    saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
+    "비용: ElevenLabs 구독 크레딧에서 차감(무료 플랜 결과물은 비상업 용도로만 쓰고, 공개할 때 ElevenLabs를 표기해야 함).",
+  ].filter(Boolean);
+  return { content: [{ type: "text", text: lines.join("\n") }], isError: !saved.saved };
 }
 
 async function callTool(name, rawArgs, ctx) {
@@ -226,6 +337,76 @@ async function callTool(name, rawArgs, ctx) {
     return { content, isError: false };
   }
 
+  if (name === "media_generate_music" && args.engine === "elevenlabs") {
+    let r;
+    try { r = await E.music(args); }
+    catch (e) { await logEleven({ kind: "music", model: args.elevenlabs_model || E.DEFAULT_MUSIC_MODEL, size: "mp3", ok: false, caller: ctx.caller, err: e.message }); throw e; }
+    await logEleven({ kind: "music", model: r.model, size: `mp3${r.durationSec != null ? "·" + Math.round(r.durationSec) + "초" : ""}`, ok: true, credits: r.credits, sec: r.seconds, caller: ctx.caller });
+    return audioResult(r, { title: `음원 생성 완료 — ElevenLabs Music (${r.model})`, kind: "music-elevenlabs", extra: [r.credits != null ? `차감 크레딧: ${r.credits}` : null] });
+  }
+
+  if (name === "media_generate_speech") {
+    const isDlg = Array.isArray(args.dialogue) ? args.dialogue.length > 0 : !!(typeof args.dialogue === "string" && args.dialogue.trim());
+    const kind = isDlg ? "dialogue" : "speech";
+    let r;
+    try { r = isDlg ? await E.dialogue(args) : await E.speech(args); }
+    catch (e) { await logEleven({ kind, model: args.model || E.DEFAULT_TTS_MODEL, size: String(args.format || "mp3"), ok: false, caller: ctx.caller, err: e.message }); throw e; }
+    await logEleven({ kind, model: r.model, size: `${r.chars}자·${r.ext}${r.durationSec != null ? "·" + Math.round(r.durationSec) + "초" : ""}`, ok: true, credits: r.credits, sec: Math.round(r.seconds * 10) / 10, caller: ctx.caller });
+    return audioResult(r, {
+      title: `${isDlg ? "대화 음성" : "음성"} 생성 완료 — ElevenLabs ${r.modelLabel} (${r.model})`,
+      kind: isDlg ? "dialogue" : "speech",
+      extra: [
+        `목소리: ${r.voices.map((v) => `${v.name}(${v.id}${v.source === "기본" ? ", 기본" : ""})`).join(", ")}`,
+        isDlg ? `대사 ${r.lines}줄 · ${r.chars}자` : `글자 ${r.chars}자`,
+        r.credits != null ? `차감 크레딧: ${r.credits}` : null,
+      ],
+    });
+  }
+
+  if (name === "media_generate_sound_effect") {
+    let r;
+    try { r = await E.soundEffect(args); }
+    catch (e) { await logEleven({ kind: "sfx", model: args.model || E.DEFAULT_SFX_MODEL, size: String(args.format || "mp3"), ok: false, caller: ctx.caller, err: e.message }); throw e; }
+    await logEleven({ kind: "sfx", model: r.model, size: `${r.ext}${r.durationSec != null ? "·" + (Math.round(r.durationSec * 10) / 10) + "초" : ""}${r.loop ? "·반복" : ""}`, ok: true, credits: r.credits, sec: Math.round(r.seconds * 10) / 10, caller: ctx.caller });
+    return audioResult(r, {
+      title: `효과음 생성 완료 — ElevenLabs (${r.model})`,
+      kind: "sfx",
+      extra: [r.requestedSec == null ? "길이: 모델이 정함(길이를 지정하면 크레딧이 줄어듦)" : `요청 길이 ${r.requestedSec}초`, r.loop ? "반복 재생용(loop)" : null, r.credits != null ? `차감 크레딧: ${r.credits}` : null],
+    });
+  }
+
+  if (name === "media_transcribe") {
+    let r;
+    try { r = await E.transcribe(args); }
+    catch (e) { await logEleven({ kind: "stt", model: args.model || E.DEFAULT_STT_MODEL, size: "", ok: false, caller: ctx.caller, err: e.message }); throw e; }
+    await logEleven({ kind: "stt", model: r.model, size: r.durationSec != null ? `${Math.round(r.durationSec)}초` : "", ok: true, credits: r.credits, sec: Math.round(r.seconds * 10) / 10, caller: ctx.caller });
+    const body = r.lines.length ? r.lines.join("\n") : r.text;
+    const fileText = [`받아쓰기 — ElevenLabs ${r.model}`, `원본: ${String(args.source_url).slice(0, 300)}`, `언어: ${r.language || "확인 안 됨"} · 길이: ${r.durationSec != null ? Math.round(r.durationSec) + "초" : "확인 안 됨"} · 화자 ${r.speakers.length || "구분 안 함"}`, "", body].join("\n");
+    const saved = await saveOrNote(Buffer.from(fileText, "utf8"), { kind: "transcript", ext: "txt", contentType: "text/plain; charset=utf-8" });
+    const LIMIT = 40000;
+    const lines = [
+      `받아쓰기 완료 — ElevenLabs ${r.model}`,
+      `언어: ${r.language || "확인 안 됨"}${r.languageProb != null ? `(확신도 ${Math.round(r.languageProb * 100)}%)` : ""} · 음성 길이: ${r.durationSec != null ? `${Math.floor(r.durationSec / 60)}분 ${Math.round(r.durationSec % 60)}초` : "확인 안 됨"} · 화자 수: ${r.speakers.length || "구분 안 함"} · 처리 ${Math.round(r.seconds * 10) / 10}초`,
+      r.credits != null ? `차감 크레딧: ${r.credits}` : null,
+      saved.saved ? `전문(.txt): ${saved.url} (보존기한 ${saved.expiresKst}까지)` : `전문 파일 저장 안 됨: ${saved.reason}`,
+      "",
+      body.length > LIMIT ? body.slice(0, LIMIT) + `\n\n… (응답에는 앞 ${LIMIT.toLocaleString()}자만 실었습니다. 전체 ${body.length.toLocaleString()}자는 위 .txt 주소에 있습니다.)` : body,
+    ].filter((x) => x != null);
+    return { content: [{ type: "text", text: lines.join("\n") }], isError: false };
+  }
+
+  if (name === "media_list_voices") {
+    const out = await E.listVoices(args);
+    const rows = out.rows;
+    const cols = rows.length ? Object.keys(rows[0]) : [];
+    const md = [`ElevenLabs 목소리 — ${out.scope === "library" ? "공유 라이브러리(무료 플랜은 API로 못 씀)" : "바로 쓸 수 있는 목소리"} ${rows.length}개${out.total != null ? ` (조건에 맞는 전체 ${out.total}개)` : out.hasMore ? " (더 있음 — 검색어·조건을 좁히세요)" : ""}`];
+    if (cols.length) {
+      md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
+      rows.forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
+    } else md.push("조건에 맞는 목소리가 없습니다.");
+    return { content: [{ type: "text", text: md.join("\n") }], structuredContent: out, isError: false };
+  }
+
   if (name === "media_generate_music") {
     let r;
     try { r = await G.generateMusic(args); }
@@ -256,20 +437,31 @@ async function callTool(name, rawArgs, ctx) {
       engines: {
         gemini: { apiKeyConfigured: !!(process.env.GEMINI_API_KEY || "").trim(), defaultImageModel: G.DEFAULT_IMAGE_MODEL, defaultMusicModel: G.DEFAULT_MUSIC_MODEL, billingExportConfigured: GB.configured() },
         gpt: { apiKeyConfigured: O.directAvailable(), adminKeyConfigured: O.adminAvailable(), pricedModels: Object.keys(O.GPT_PRICES) },
+        elevenlabs: { apiKeyConfigured: E.available(), defaultTtsModel: E.DEFAULT_TTS_MODEL, defaultVoice: E.DEFAULT_VOICE.name, defaultSfxModel: E.DEFAULT_SFX_MODEL, defaultSttModel: E.DEFAULT_STT_MODEL },
       },
       usageLog: { configured: U.configured(), maxRows: U.MAX_ROWS },
       blobConfigured: S.blobConfigured(),
       retentionDays: S.retentionDays(),
     };
+    if (E.available()) { try { status.engines.elevenlabs.subscription = await E.subscription(); } catch (e) { status.engines.elevenlabs.subscriptionError = e.message; } }
     try { status.geminiModels = await G.listMediaModels(); } catch (e) { status.geminiModelListError = e.message; }
     try { status.storage = await S.cleanupExpired({ dryRun: true }); } catch (e) { status.storageError = e.message; }
     return { content: [{ type: "text", text: JSON.stringify(status, null, 2) }], isError: false };
   }
 
   if (name === "media_usage") {
-    const by = ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual"].includes(args.group_by) ? args.group_by : "summary";
+    const by = ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual", "elevenlabs_actual"].includes(args.group_by) ? args.group_by : "summary";
     let out;
-    if (by === "openai_actual") {
+    if (by === "elevenlabs_actual") {
+      const sub = await E.subscription();
+      // 이번 주기(마지막 초기화 이후) 이 서버가 쓴 크레딧 — 주기 시작은 다음 초기화에서 한 주기를 거슬러 센다(월 단위)
+      let since = null;
+      if (sub.resetIso) { const d = new Date(sub.resetIso); d.setUTCMonth(d.getUTCMonth() - 1); since = d.toISOString(); }
+      const mine = await U.sumCredits(["elevenlabs"], since).catch(() => null);
+      const pct = sub.limit ? Math.round(sub.used / sub.limit * 1000) / 10 : null;
+      out = { meta: { 기준: "ElevenLabs GET /v1/user/subscription(실시간, 크레딧을 쓰지 않는 조회) — 계정 전체(웹 화면 사용 포함)", 등급: sub.tier, 상태: sub.status },
+        rows: [{ 항목: "(이번 주기 크레딧)", 등급: sub.tier, "사용 크레딧": sub.used, "한도 크레딧": sub.limit, "남은 크레딧": sub.remaining, "사용률(%)": pct, "다음 초기화(KST)": sub.resetKst, "이 서버 사용(주기 시작 이후)": mine, 초과사용: sub.overage, 목소리슬롯: sub.voiceSlots, 비고: sub.tier === "free" ? "무료 플랜 — 비상업 용도·공개 시 ElevenLabs 표기, 음악·라이브러리 목소리 API 불가" : "" }] };
+    } else if (by === "openai_actual") {
       const k = new Date(Date.now() + 9 * 3600000), y = k.getUTCFullYear(), m = k.getUTCMonth();
       // 선불 충전 잔액 원장(OPENAI_CREDIT_LEDGER, JSON): [{date:"YYYY-MM-DD"(UTC 하루 시작), balance:그날 시작 잔액}, {date, add:충전액}, …]
       // 잔액 = 기준 잔액 + 그 뒤 충전액 − 기준일 이후 실제 청구액. 잔액 조회 API가 없어 이렇게 센다(자동 충전 꺼짐 — 사용자 확인 2026-12-01).
@@ -352,7 +544,7 @@ async function callTool(name, rawArgs, ctx) {
     } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
     const cols = rows.length ? Object.keys(rows[0]) : [];
-    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : by === "gemini_actual" ? "Gemini 실제 청구액" : "비용은 추정"})`];
+    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : by === "gemini_actual" ? "Gemini 실제 청구액" : by === "elevenlabs_actual" ? "ElevenLabs 구독 크레딧" : "비용은 추정"})`];
     if (cols.length) {
       md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
       rows.slice(0, 60).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
