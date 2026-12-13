@@ -192,7 +192,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual", "elevenlabs_actual"], default: "summary", description: "elevenlabs_actual: ElevenLabs 구독 크레딧(사용·한도·남은 양·다음 초기화 한국시간 — 크레딧을 쓰지 않는 조회), gemini_actual: Google Cloud 결제 내역 BigQuery 내보내기의 Gemini API 실제 청구액(지난달 1일부터 한국시간 날짜×SKU, 결제 통화 — 하루쯤 늦게 반영), openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
+        group_by: { type: "string", enum: ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual", "elevenlabs_actual", "cloud_actual"], default: "summary", description: "cloud_actual: 구글 클라우드 변환 서버(Cloud Run hwp-render — 한글 쪽 그림·Office 대체 변환)의 Cloud Run·Cloud Build·Artifact Registry 실제 사용량(가격 단위)·청구액·무료 등급 크레딧(이번 달·지난달, 한국시간 월, 결제 내역 내보내기 — 하루쯤 늦게 반영)과 Cloud Run 무료 등급(요청 기반 결제: CPU 180,000 vCPU초·메모리 360,000 GiB초·요청 200만 건/월) 대비 사용률, elevenlabs_actual: ElevenLabs 구독 크레딧(사용·한도·남은 양·다음 초기화 한국시간 — 크레딧을 쓰지 않는 조회), gemini_actual: Google Cloud 결제 내역 BigQuery 내보내기의 Gemini API 실제 청구액(지난달 1일부터 한국시간 날짜×SKU, 결제 통화 — 하루쯤 늦게 반영), openai_actual: OpenAI 조직 Costs API의 실제 청구액(지난달 1일부터 UTC 날짜×항목, 조직 전체 — 이미지 외 사용 포함, 관리자 키 필요)" },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 30, description: "recent에서 돌려줄 건수" },
       },
     },
@@ -450,7 +450,7 @@ async function callTool(name, rawArgs, ctx) {
   }
 
   if (name === "media_usage") {
-    const by = ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual", "elevenlabs_actual"].includes(args.group_by) ? args.group_by : "summary";
+    const by = ["summary", "daily", "models", "recent", "openai_actual", "gemini_actual", "elevenlabs_actual", "cloud_actual"].includes(args.group_by) ? args.group_by : "summary";
     let out;
     if (by === "elevenlabs_actual") {
       const sub = await E.subscription();
@@ -541,10 +541,35 @@ async function callTool(name, rawArgs, ctx) {
           out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", 금액: Math.round(bal), 충전액: Math.round(adds), "누적 사용": Math.round(adds - bal), 통화: gl.currency || "KRW", 월: month, 상태: "정상", 환율: fx || null, 비고: (runout ? `이번 달 하루 평균(추정)으로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · ${basis}` });
         }
       }
+    } else if (by === "cloud_actual") {
+      const k = new Date(Date.now() + 9 * 3600000), month = k.toISOString().slice(0, 7);
+      const prev = new Date(Date.UTC(k.getUTCFullYear(), k.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+      let cached = await U.cacheGet("cloud_costs"), res, fetchedAt, stale = null;
+      if (cached && cached.month === month && Date.now() - cached.at < 3600000) { res = cached.res; fetchedAt = cached.at; }
+      else {
+        try { res = await GB.fetchCloudCosts(); fetchedAt = Date.now(); await U.cacheSet("cloud_costs", { month, at: fetchedAt, res }); }
+        catch (e) { if (!cached || cached.month !== month) throw e; res = cached.res; fetchedAt = cached.at; stale = e.message; }
+      }
+      const r2 = (v) => Math.round(v * 100) / 100;
+      const currency = (res.rows[0] && res.rows[0].currency) || "";
+      const sum = (m, f) => res.rows.filter((x) => x.month === m).reduce((a, x) => a + f(x), 0);
+      // Cloud Run 무료 등급(요청 기반 결제, 월) — 가격 단위가 second(CPU)·gibibyte second(메모리)·count/requests(요청)인 SKU를 합친다
+      const run = res.rows.filter((x) => x.month === month && x.service === "Cloud Run");
+      const pick = (re, unitRe) => run.filter((x) => re.test(x.sku) && (!unitRe || unitRe.test(x.unit))).reduce((a, x) => a + x.qty, 0);
+      const cpu = pick(/cpu/i, /second/i), mem = pick(/memory/i, /second/i), req = pick(/request/i);
+      const free = { cpu: 180000, mem: 360000, req: 2000000 };
+      const pct = (v, lim) => Math.round(v / lim * 1000) / 10;
+      out = { meta: { 기준: "Google Cloud 결제 내역 BigQuery 내보내기 — Cloud Run·Cloud Build·Artifact Registry(한국시간 월, 하루쯤 늦게 반영). 금액은 크레딧 차감 전, 무료 등급은 크레딧(FREE_TIER)으로 빠짐", 상태: res.notReady ? "내보내기 데이터가 아직 없음" : "정상", 통화: currency, 조회시각: new Date(fetchedAt + 9 * 3600000).toISOString().slice(0, 16).replace("T", " "), 갱신실패: stale, 이번달: month,
+          "이번 달 사용액": r2(sum(month, (x) => x.cost)), "이번 달 크레딧": r2(sum(month, (x) => x.credits)), "이번 달 청구 예상(크레딧 차감 후)": r2(sum(month, (x) => x.cost + x.credits)),
+          "지난달 청구(크레딧 차감 후)": r2(sum(prev, (x) => x.cost + x.credits)),
+          "Cloud Run CPU(vCPU초)": Math.round(cpu), "CPU 무료 대비(%)": pct(cpu, free.cpu), "Cloud Run 메모리(GiB초)": Math.round(mem), "메모리 무료 대비(%)": pct(mem, free.mem), "Cloud Run 요청(건)": Math.round(req), "요청 무료 대비(%)": pct(req, free.req) },
+        rows: [{ 월: month, 서비스: "(이번 달 합계)", 항목: "", 사용량: null, 단위: "", 사용액: r2(sum(month, (x) => x.cost)), 크레딧: r2(sum(month, (x) => x.credits)), "청구(차감 후)": r2(sum(month, (x) => x.cost + x.credits)), 통화: currency },
+          { 월: month, 서비스: "(Cloud Run 무료 등급 대비)", 항목: `CPU ${Math.round(cpu)}/${free.cpu} vCPU초(${pct(cpu, free.cpu)}%) · 메모리 ${Math.round(mem)}/${free.mem} GiB초(${pct(mem, free.mem)}%) · 요청 ${Math.round(req)}/${free.req}건(${pct(req, free.req)}%)`, 사용량: null, 단위: "", 사용액: null, 크레딧: null, "청구(차감 후)": null, 통화: currency }]
+          .concat(res.rows.map((x) => ({ 월: x.month, 서비스: x.service, 항목: x.sku, 사용량: Math.round(x.qty * 1000) / 1000, 단위: x.unit, 사용액: r2(x.cost), 크레딧: r2(x.credits), "청구(차감 후)": r2(x.cost + x.credits), 통화: x.currency }))) };
     } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
     const cols = rows.length ? Object.keys(rows[0]) : [];
-    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : by === "gemini_actual" ? "Gemini 실제 청구액" : by === "elevenlabs_actual" ? "ElevenLabs 구독 크레딧" : "비용은 추정"})`];
+    const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : by === "gemini_actual" ? "Gemini 실제 청구액" : by === "elevenlabs_actual" ? "ElevenLabs 구독 크레딧" : by === "cloud_actual" ? "구글 클라우드 변환 서버 실제 사용량·청구액" : "비용은 추정"})`];
     if (cols.length) {
       md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
       rows.slice(0, 60).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
