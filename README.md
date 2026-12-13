@@ -66,3 +66,7 @@ GEMINI_API_KEY=... node scripts/smoketest.js image    # 실제 생성 1회(약 $
 - 무료 플랜 실측: TTS·대화·효과음·받아쓰기 정상 / 음악 402 / 라이브러리 목소리 402(라이브러리에서 '저장'해 내 목록에 보여도 마찬가지).
 - 44.1kHz WAV는 Pro 이상 — `format=wav`면 44.1kHz를 먼저 시도하고 막히면 24kHz로 만든다.
 - 동시 요청 상한은 무료 2건(응답 헤더 `maximum-concurrent-requests`).
+
+## cloud_actual (2026-12-13)
+
+`media_usage(group_by="cloud_actual")` — 구글 클라우드 변환 서버(Cloud Run `hwp-render`, web-reader-mcp/cloudrun-hwp — 한글 쪽 그림·Office 대체 변환)의 Cloud Run·Cloud Build·Artifact Registry 실제 사용량·청구액을 같은 결제 내역 BigQuery 내보내기(`GCP_BILLING_DATASET`)에서 읽는다. 이번 달·지난달(한국시간 월) 서비스×SKU별 사용량(가격 단위)·사용액·크레딧(무료 등급 FREE_TIER 포함)·차감 후 청구액, Cloud Run 무료 등급(요청 기반 결제: 180,000 vCPU초·360,000 GiB초·요청 200만 건) 대비 사용률. 1시간 캐시. 운영 현황 대시보드가 이 값을 그린다.
