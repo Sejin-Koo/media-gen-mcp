@@ -563,8 +563,8 @@ async function callTool(name, rawArgs, ctx) {
           "이번 달 사용액": r2(sum(month, (x) => x.cost)), "이번 달 크레딧": r2(sum(month, (x) => x.credits)), "이번 달 청구 예상(크레딧 차감 후)": r2(sum(month, (x) => x.cost + x.credits)),
           "지난달 청구(크레딧 차감 후)": r2(sum(prev, (x) => x.cost + x.credits)),
           "Cloud Run CPU(vCPU초)": Math.round(cpu), "CPU 무료 대비(%)": pct(cpu, free.cpu), "Cloud Run 메모리(GiB초)": Math.round(mem), "메모리 무료 대비(%)": pct(mem, free.mem), "Cloud Run 요청(건)": Math.round(req), "요청 무료 대비(%)": pct(req, free.req) },
-        rows: [{ 월: month, 서비스: "(이번 달 합계)", 항목: "", 사용량: null, 단위: "", 사용액: r2(sum(month, (x) => x.cost)), 크레딧: r2(sum(month, (x) => x.credits)), "청구(차감 후)": r2(sum(month, (x) => x.cost + x.credits)), 통화: currency },
-          { 월: month, 서비스: "(Cloud Run 무료 등급 대비)", 항목: `CPU ${Math.round(cpu)}/${free.cpu} vCPU초(${pct(cpu, free.cpu)}%) · 메모리 ${Math.round(mem)}/${free.mem} GiB초(${pct(mem, free.mem)}%) · 요청 ${Math.round(req)}/${free.req}건(${pct(req, free.req)}%)`, 사용량: null, 단위: "", 사용액: null, 크레딧: null, "청구(차감 후)": null, 통화: currency }]
+        rows: [{ 월: month, 서비스: "(이번 달 합계)", 항목: "", 사용량: null, 단위: "", 사용액: r2(sum(month, (x) => x.cost)), 크레딧: r2(sum(month, (x) => x.credits)), "청구(차감 후)": r2(sum(month, (x) => x.cost + x.credits)), 통화: currency,
+          "지난달 청구(차감 후)": r2(sum(prev, (x) => x.cost + x.credits)), "CPU(vCPU초)": Math.round(cpu), "CPU 무료(vCPU초)": free.cpu, "메모리(GiB초)": Math.round(mem), "메모리 무료(GiB초)": free.mem, "요청(건)": Math.round(req), "요청 무료(건)": free.req, 상태: res.notReady ? "데이터 대기" : "정상" }]
           .concat(res.rows.map((x) => ({ 월: x.month, 서비스: x.service, 항목: x.sku, 사용량: Math.round(x.qty * 1000) / 1000, 단위: x.unit, 사용액: r2(x.cost), 크레딧: r2(x.credits), "청구(차감 후)": r2(x.cost + x.credits), 통화: x.currency }))) };
     } else out = await U.report(by, { limit: args.limit });
     const rows = out.rows || [];
