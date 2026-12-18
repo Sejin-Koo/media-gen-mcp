@@ -4,7 +4,9 @@
 // 엔드포인트: POST /api/mcp?k=<게이트키>
 // 환경변수: GEMINI_API_KEY, OPENAI_API_KEY, ELEVENLABS_API_KEY, BLOB_READ_WRITE_TOKEN(Blob 연결 시 자동), MEDIA_RETENTION_DAYS(기본 30),
 //          KV_REST_API_URL·KV_REST_API_TOKEN(사용 기록 — agent-relay-usage Redis 연결 시 자동),
-//          MCP_GATE_KEYS, MCP_GATE_MODE
+//          MCP_GATE_KEYS, MCP_GATE_MODE,
+//          MCP_TOOL_KEYS(도구 제한 키 — "키@도구+도구,키@도구". 이 키는 적힌 도구만 목록에 보이고 부를 수 있다.
+//          업무 에이전트 중계 서버가 받아쓰기(media_transcribe)만 쓰게 하려고 둠 — 2026-12-19 사용자 결정. 생성 도구는 본인 키만)
 
 const G = require("../lib/gemini");
 const S = require("../lib/store");
@@ -13,11 +15,17 @@ const U = require("../lib/usage");
 const GB = require("../lib/gcpbilling");
 const E = require("../lib/elevenlabs");
 
-const SERVER_INFO = { name: "media-gen-mcp", version: "1.3.0" };
+const SERVER_INFO = { name: "media-gen-mcp", version: "1.4.0" };
 const INLINE_IMAGE_MAX = 1.5 * 1024 * 1024; // 이보다 큰 이미지는 링크로만 준다(응답 크기 보호)
 
 const GATE_KEYS = (process.env.MCP_GATE_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const GATE_MODE = (process.env.MCP_GATE_MODE || "observe").trim().toLowerCase();
+// 도구 제한 키: { 키: [도구 이름…] }. MCP_GATE_KEYS에 같은 키가 있으면 전체 허용이 우선한다
+const TOOL_KEYS = (process.env.MCP_TOOL_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean).reduce((m, e) => {
+  const i = e.indexOf("@");
+  if (i > 0) m[e.slice(0, i)] = e.slice(i + 1).split("+").map((t) => t.trim()).filter(Boolean);
+  return m;
+}, {});
 
 function keyLabel(k) {
   if (!k) return "(none)";
@@ -589,10 +597,11 @@ async function handleRpc(payload, ctx) {
     case "ping":
       return { jsonrpc: "2.0", id, result: {} };
     case "tools/list":
-      return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+      return { jsonrpc: "2.0", id, result: { tools: ctx && ctx.only ? TOOLS.filter((t) => ctx.only.includes(t.name)) : TOOLS } };
     case "tools/call": {
       const name = params && params.name;
       if (!TOOLS.some((t) => t.name === name)) return { jsonrpc: "2.0", id, error: { code: -32602, message: `알 수 없는 도구입니다: ${name}` } };
+      if (ctx && ctx.only && !ctx.only.includes(name)) return { jsonrpc: "2.0", id, error: { code: -32001, message: `이 키로는 쓸 수 없는 도구입니다: ${name}` } };
       try {
         return { jsonrpc: "2.0", id, result: await callTool(name, (params && params.arguments) || {}, ctx) };
       } catch (e) {
@@ -613,12 +622,15 @@ module.exports = async (req, res) => {
 
   // ─── 접근 게이트(sys-mcp-gatekey 2-2) — 호출 1회가 곧 과금이라 기본 차단 ───
   let caller = "(none)";
+  let only = null;
   {
     let gk = (req.query && req.query.k) || null;
     if (!gk) { try { gk = new URL(req.url, "http://localhost").searchParams.get("k"); } catch (e) { gk = null; } }
-    const allowed = GATE_KEYS.length === 0 || (!!gk && GATE_KEYS.includes(gk));
+    const full = GATE_KEYS.length === 0 || (!!gk && GATE_KEYS.includes(gk));
+    if (!full && gk && TOOL_KEYS[gk]) only = TOOL_KEYS[gk];
+    const allowed = full || !!only;
     caller = keyLabel(gk);
-    console.log(`[gate] mode=${GATE_MODE} caller=${caller} allowed=${allowed}`);
+    console.log(`[gate] mode=${GATE_MODE} caller=${caller} allowed=${allowed}${only ? " only=" + only.join("+") : ""}`);
     if (!allowed && GATE_MODE === "enforce") {
       res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "접근 권한이 없습니다. 발급받은 게이트키가 포함된 주소(…/api/mcp?k=<발급키>)로 호출하세요." } });
       return;
@@ -643,8 +655,8 @@ module.exports = async (req, res) => {
     return;
   }
   try {
-    if (Array.isArray(body)) res.status(200).json(await Promise.all(body.map((b) => handleRpc(b, { caller }))));
-    else res.status(200).json(await handleRpc(body, { caller }));
+    if (Array.isArray(body)) res.status(200).json(await Promise.all(body.map((b) => handleRpc(b, { caller, only }))));
+    else res.status(200).json(await handleRpc(body, { caller, only }));
   } catch (err) {
     res.status(500).json({ jsonrpc: "2.0", id: (body && body.id) || null, error: { code: -32000, message: err.message } });
   }
