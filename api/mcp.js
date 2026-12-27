@@ -15,8 +15,10 @@ const U = require("../lib/usage");
 const GB = require("../lib/gcpbilling");
 const E = require("../lib/elevenlabs");
 
-const SERVER_INFO = { name: "media-gen-mcp", version: "1.4.0" };
+const SERVER_INFO = { name: "media-gen-mcp", version: "1.5.0" };
 const INLINE_IMAGE_MAX = 1.5 * 1024 * 1024; // 이보다 큰 이미지는 링크로만 준다(응답 크기 보호)
+const INLINE_IMAGE_RESCUE = 3 * 1024 * 1024; // 저장에 실패했을 때는 여기까지 응답에 싣는다(함수 응답 한도 4.5MB, base64 4/3배)
+const USAGE_TABLE_MAX = 200; // media_usage 글 표에 싣는 행 수(전체는 structuredContent)
 
 const GATE_KEYS = (process.env.MCP_GATE_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const GATE_MODE = (process.env.MCP_GATE_MODE || "observe").trim().toLowerCase();
@@ -99,9 +101,9 @@ const TOOLS = [
         reference_images: { type: "array", items: { type: "string" }, description: "곡의 영감이 될 이미지 http(s) 주소(lyria-3.5만, 최대 10장)." },
         engine: { type: "string", enum: ["lyria", "elevenlabs"], default: "lyria", description: "lyria=Google Lyria, elevenlabs=ElevenLabs Music(유료 플랜 필요)." },
         elevenlabs_model: { type: "string", enum: E.MUSIC_MODELS, default: E.DEFAULT_MUSIC_MODEL, description: "engine=elevenlabs일 때 모델." },
-        length_seconds: { type: "number", minimum: 3, maximum: 600, description: "engine=elevenlabs일 때 곡 길이(초). 없으면 모델이 정한다." },
-        instrumental: { type: "boolean", default: false, description: "engine=elevenlabs일 때 반드시 연주곡으로." },
-        lyrics: { type: "string", description: "engine=elevenlabs일 때 쓸 가사." },
+        length_seconds: { type: "number", minimum: 3, maximum: 600, description: "곡 길이(초). elevenlabs는 그대로 맞추고, lyria는 프롬프트에 글로 넣어 대략만 맞는다(30초 클립 모델은 고정). 없으면 모델이 정한다." },
+        instrumental: { type: "boolean", default: false, description: "연주곡으로(보컬 없음). lyria는 프롬프트에 글로 넣는다. lyrics와 함께 쓸 수 없다." },
+        lyrics: { type: "string", description: "쓸 가사. lyria는 프롬프트의 Lyrics: 아래에 넣는다." },
       },
       required: ["prompt"],
     },
@@ -185,7 +187,7 @@ const TOOLS = [
         language: { type: "string", description: "언어 코드(예: ko, en)." },
         gender: { type: "string", enum: ["male", "female", "neutral"], description: "성별." },
         age: { type: "string", enum: ["young", "middle_aged", "old"], description: "연령대." },
-        use_case: { type: "string", description: "용도(library만, 예: narrative_story, conversational, informative_educational, advertisement)." },
+        use_case: { type: "string", description: "용도(예: narrative_story, conversational, informative_educational, advertisement)." },
         page_size: { type: "integer", minimum: 1, maximum: 100, default: 30, description: "돌려줄 수." },
       },
     },
@@ -215,7 +217,8 @@ const TOOLS = [
 
 // 일부 클라이언트는 인자를 문자열로 보낸다(배열은 JSON 문자열) — sys-mcp-server-dev 1-10
 function normalizeArgs(a) {
-  const out = Object.assign({}, a || {});
+  const out = {};
+  for (const [k, v] of Object.entries(a || {})) if (v !== null && v !== undefined && v !== "") out[k] = v; // 빈 값은 안 준 것으로
   if (typeof out.reference_images === "string") {
     const s = out.reference_images.trim();
     if (s.startsWith("[")) { try { out.reference_images = JSON.parse(s); } catch (e) { out.reference_images = [s]; } }
@@ -225,6 +228,37 @@ function normalizeArgs(a) {
   if (typeof out.google_search === "string") out.google_search = out.google_search === "true";
   if (out.image_size !== undefined) out.image_size = String(out.image_size).toUpperCase().replace(/^512K?$/, "512");
   return out;
+}
+
+// 과금 전에 값부터 본다(1.5.0) — 목록에 없는 화면비·해상도·모델은 거절한다. 전에는 기본값으로 바꿔 만들고 과금됐다.
+// 숫자 범위는 생성·받아쓰기 도구에서만 거절하고, 무료 조회 도구는 각자 범위 안으로 맞춘다.
+const FREE_TOOLS = ["media_list_voices", "media_usage", "media_status"];
+function validateArgs(name, args) {
+  const tool = TOOLS.find((t) => t.name === name);
+  const props = (tool && tool.inputSchema.properties) || {};
+  const bad = [], notes = [];
+  for (const [k, v] of Object.entries(args)) {
+    const p = props[k];
+    if (!p) { if (!k.startsWith("_") && !(k === "reference_images" && !v.length)) notes.push(`이 도구에 없는 인자라 쓰지 않았습니다: ${k}`); continue; }
+    if (p.enum) {
+      const hit = p.enum.find((e) => e.toLowerCase() === String(v).trim().toLowerCase());
+      if (hit === undefined) bad.push(`${k}=${v} (쓸 수 있는 값: ${p.enum.join(", ")})`);
+      else args[k] = hit;
+    } else if ((p.type === "number" || p.type === "integer") && !FREE_TOOLS.includes(name)) {
+      const n = Number(v);
+      if (!Number.isFinite(n) || (p.minimum != null && n < p.minimum) || (p.maximum != null && n > p.maximum)) {
+        bad.push(`${k}=${v}${p.minimum != null && p.maximum != null ? ` (범위: ${p.minimum}~${p.maximum})` : " (숫자를 넣으세요)"}`);
+      } else args[k] = n;
+    }
+  }
+  if (bad.length) throw new Error(`지원하지 않는 값입니다${FREE_TOOLS.includes(name) ? "" : "(만들지 않았고 비용도 들지 않았습니다)"}: ${bad.join(" / ")}`);
+  return notes;
+}
+// 고른 엔진이 쓰지 않는 지정 — 기본값과 다를 때만 알린다
+function unusedNote(name, args, keys, why) {
+  const props = TOOLS.find((t) => t.name === name).inputSchema.properties;
+  const list = keys.filter((k) => args[k] !== undefined && args[k] !== props[k].default);
+  return list.length ? `적용되지 않은 지정: ${list.map((k) => `${k}=${args[k]}`).join(", ")} — ${why}` : null;
 }
 
 const TEXTY = /["“”'‘’「」『』]|도식|다이어그램|인포그래픽|아이콘|로고|차트|그래프|표지|배너|포스터 문구|글자|텍스트|문구|제목|슬로건|diagram|infographic|icon|logo|chart|text|typography|caption|title/i;
@@ -257,9 +291,14 @@ function usd(n) {
   return n == null ? "확인 안 됨" : `$${n.toFixed(n < 0.1 ? 4 : 3)}`;
 }
 
+// 이미 과금된 결과라 저장이 실패하면 한 번 더 해 본다
 async function saveOrNote(buffer, opts) {
-  try { return await S.saveMedia(buffer, opts); }
-  catch (e) { return { saved: false, reason: `파일 저장 실패: ${e.message}` }; }
+  let err;
+  for (let i = 0; i < 2; i++) {
+    try { return await S.saveMedia(buffer, opts); }
+    catch (e) { err = e; if (i === 0) await new Promise((r) => setTimeout(r, 800)); }
+  }
+  return { saved: false, reason: `파일 저장 실패(두 번 시도): ${err.message}` };
 }
 
 // ElevenLabs 호출 기록 — 구독 크레딧이라 호출당 추가 비용은 0으로 적고, 차감 크레딧은 cr에 남긴다.
@@ -272,10 +311,11 @@ async function audioResult(r, { title, kind, extra }) {
   const saved = await saveOrNote(r.buffer, { kind, ext: r.ext, contentType: r.mimeType });
   const d = r.durationSec;
   const lines = [
-    title,
+    saved.saved ? title : `${title} — 그러나 파일을 저장하지 못해 전달하지 못했습니다`,
     `길이: ${d != null ? (d >= 60 ? `${Math.floor(d / 60)}분 ${Math.round(d % 60)}초` : `${Math.round(d * 10) / 10}초`) + (r.ext === "mp3" ? "(추정)" : "") : "확인 안 됨"} · ${r.ext.toUpperCase()} · ${Math.round(r.buffer.length / 1024)}KB · 생성 ${Math.round(r.seconds * 10) / 10}초`,
     ...(extra || []).filter(Boolean),
     r.formatNote || null,
+    ...(r.notes || []),
     saved.saved ? `파일 주소(브라우저에서 바로 재생): ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
     saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
     "비용: ElevenLabs 구독 크레딧에서 차감(무료 플랜 결과물은 비상업 용도로만 쓰고, 공개할 때 ElevenLabs를 표기해야 함).",
@@ -286,6 +326,7 @@ async function audioResult(r, { title, kind, extra }) {
 async function callTool(name, rawArgs, ctx) {
   const args = normalizeArgs(rawArgs);
   ctx = ctx || {};
+  const argNotes = validateArgs(name, args);
   if (name === "media_generate_image") {
     const prompt = String(args.prompt || "").trim();
     if (!prompt) throw new Error("prompt는 필수입니다.");
@@ -301,6 +342,8 @@ async function callTool(name, rawArgs, ctx) {
       }
       r = await O.generateOpenAIImage({ prompt, model: args.gpt_model, size: gs.size, quality: args.quality, output_format: "png", refs });
       if (refs.length) extra.push(`참조 이미지 ${refs.length}장 사용`);
+      extra.push(unusedNote(name, args, ["gemini_model"], "GPT로 만들었습니다"));
+      if (args.image_size === "512") extra.push("GPT는 512를 낼 수 없어 1024px로 만들었습니다.");
       label = "OpenAI GPT Image"; model = r.model; dims = G.imageDims(r.buffer);
       if (!gs.exact) extra.push(`GPT는 ${args.aspect_ratio}·${args.image_size}를 그대로 낼 수 없어 ${gs.size}로 만들었습니다.`);
       extra.push(`품질 ${r.quality} · 경로 ${r.route}`);
@@ -310,6 +353,7 @@ async function callTool(name, rawArgs, ctx) {
       extra.push(`화면비 ${r.aspectRatio} · 해상도 ${r.imageSize}`);
       if (r.refCount) extra.push(`참조 이미지 ${r.refCount}장 사용`);
       if (r.sizeNote) extra.push(r.sizeNote);
+      extra.push(unusedNote(name, args, ["gpt_model", "quality"], "Gemini로 만들었습니다"));
       if (r.modelText) extra.push(`모델 메모: ${r.modelText.slice(0, 500)}`);
     }
     } catch (e) {
@@ -330,19 +374,25 @@ async function callTool(name, rawArgs, ctx) {
     }
     const ext = r.mimeType === "image/png" ? "png" : r.mimeType === "image/webp" ? "webp" : "jpg";
     const saved = await saveOrNote(r.buffer, { kind: `image-${pick.engine}`, ext, contentType: r.mimeType });
+    const inline = r.buffer.length <= (saved.saved ? INLINE_IMAGE_MAX : INLINE_IMAGE_RESCUE);
+    const delivered = saved.saved || inline;
     const lines = [
-      `이미지 생성 완료 — ${label} (${model})`,
+      delivered ? `이미지 생성 완료 — ${label} (${model})` : `이미지를 만들었지만 전달하지 못했습니다 — ${label} (${model}). 비용은 들었습니다. 저장소를 확인한 뒤(media_status) 다시 만드세요.`,
       `엔진 선택: ${pick.reason}`,
       `크기: ${dims ? `${dims.w}×${dims.h}px` : "확인 안 됨"} · ${Math.round(r.buffer.length / 1024)}KB · ${Math.round(r.seconds * 10) / 10}초`,
-      ...extra,
+      ...extra, ...argNotes,
       saved.saved ? `파일 주소: ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
       saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
       pick.engine === "gemini" ? `예상 비용(공식 가격표 기준 추정): ${usd(priceUsd)}` : `예상 비용(토큰 사용량 × 공개 단가 추정): ${usd(priceUsd)}`,
     ].filter(Boolean);
     const content = [{ type: "text", text: lines.join("\n") }];
-    if (r.buffer.length <= INLINE_IMAGE_MAX) content.push({ type: "image", data: r.buffer.toString("base64"), mimeType: r.mimeType });
-    else content.push({ type: "text", text: `이미지가 ${Math.round(r.buffer.length / 1048576 * 10) / 10}MB라 응답에 싣지 않았습니다. 위 주소로 보세요.` });
-    return { content, isError: false };
+    if (inline) content.push({ type: "image", data: r.buffer.toString("base64"), mimeType: r.mimeType });
+    else content.push({ type: "text", text: `이미지가 ${Math.round(r.buffer.length / 1048576 * 10) / 10}MB라 응답에 싣지 않았습니다.${saved.saved ? " 위 주소로 보세요." : ""}` });
+    return { content, isError: !delivered };
+  }
+
+  if (name === "media_generate_music" && args.lyrics && (args.instrumental === true || args.instrumental === "true")) {
+    throw new Error("가사(lyrics)와 연주곡(instrumental)은 함께 쓸 수 없습니다(만들지 않았고 비용도 들지 않았습니다). 하나만 넣으세요.");
   }
 
   if (name === "media_generate_music" && args.engine === "elevenlabs") {
@@ -350,7 +400,7 @@ async function callTool(name, rawArgs, ctx) {
     try { r = await E.music(args); }
     catch (e) { await logEleven({ kind: "music", model: args.elevenlabs_model || E.DEFAULT_MUSIC_MODEL, size: "mp3", ok: false, caller: ctx.caller, err: e.message }); throw e; }
     await logEleven({ kind: "music", model: r.model, size: `mp3${r.durationSec != null ? "·" + Math.round(r.durationSec) + "초" : ""}`, ok: true, credits: r.credits, sec: r.seconds, caller: ctx.caller });
-    return audioResult(r, { title: `음원 생성 완료 — ElevenLabs Music (${r.model})`, kind: "music-elevenlabs", extra: [r.credits != null ? `차감 크레딧: ${r.credits}` : null] });
+    return audioResult(r, { title: `음원 생성 완료 — ElevenLabs Music (${r.model})`, kind: "music-elevenlabs", extra: [r.credits != null ? `차감 크레딧: ${r.credits}` : null, unusedNote(name, args, ["model"], "ElevenLabs로 만들었습니다(모델은 elevenlabs_model)"), ...argNotes] });
   }
 
   if (name === "media_generate_speech") {
@@ -367,6 +417,7 @@ async function callTool(name, rawArgs, ctx) {
         `목소리: ${r.voices.map((v) => `${v.name}(${v.id}${v.source === "기본" ? ", 기본" : ""})`).join(", ")}`,
         isDlg ? `대사 ${r.lines}줄 · ${r.chars}자` : `글자 ${r.chars}자`,
         r.credits != null ? `차감 크레딧: ${r.credits}` : null,
+        ...argNotes,
       ],
     });
   }
@@ -379,7 +430,7 @@ async function callTool(name, rawArgs, ctx) {
     return audioResult(r, {
       title: `효과음 생성 완료 — ElevenLabs (${r.model})`,
       kind: "sfx",
-      extra: [r.requestedSec == null ? "길이: 모델이 정함(길이를 지정하면 크레딧이 줄어듦)" : `요청 길이 ${r.requestedSec}초`, r.loop ? "반복 재생용(loop)" : null, r.credits != null ? `차감 크레딧: ${r.credits}` : null],
+      extra: [r.requestedSec == null ? "길이: 모델이 정함(길이를 지정하면 크레딧이 줄어듦)" : `요청 길이 ${r.requestedSec}초`, r.loop ? "반복 재생용(loop)" : null, r.credits != null ? `차감 크레딧: ${r.credits}` : null, ...argNotes],
     });
   }
 
@@ -397,8 +448,9 @@ async function callTool(name, rawArgs, ctx) {
       `언어: ${r.language || "확인 안 됨"}${r.languageProb != null ? `(확신도 ${Math.round(r.languageProb * 100)}%)` : ""} · 음성 길이: ${r.durationSec != null ? `${Math.floor(r.durationSec / 60)}분 ${Math.round(r.durationSec % 60)}초` : "확인 안 됨"} · 화자 수: ${r.speakers.length || "구분 안 함"} · 처리 ${Math.round(r.seconds * 10) / 10}초`,
       r.credits != null ? `차감 크레딧: ${r.credits}` : null,
       saved.saved ? `전문(.txt): ${saved.url} (보존기한 ${saved.expiresKst}까지)` : `전문 파일 저장 안 됨: ${saved.reason}`,
+      ...r.notes, ...argNotes,
       "",
-      body.length > LIMIT ? body.slice(0, LIMIT) + `\n\n… (응답에는 앞 ${LIMIT.toLocaleString()}자만 실었습니다. 전체 ${body.length.toLocaleString()}자는 위 .txt 주소에 있습니다.)` : body,
+      body.length > LIMIT ? body.slice(0, LIMIT) + `\n\n… (응답에는 앞 ${LIMIT.toLocaleString()}자만 실었습니다. 전체 ${body.length.toLocaleString()}자는 ${saved.saved ? "위 .txt 주소에 있습니다" : "파일 저장에 실패해 받을 수 없습니다 — 녹음을 나눠 다시 받아쓰세요"}.)` : body,
     ].filter((x) => x != null);
     return { content: [{ type: "text", text: lines.join("\n") }], isError: false };
   }
@@ -429,8 +481,9 @@ async function callTool(name, rawArgs, ctx) {
     const saved = await saveOrNote(r.buffer, { kind: "music", ext: r.ext, contentType: r.mimeType });
     const mm = r.durationSec != null ? `${Math.floor(r.durationSec / 60)}분 ${Math.round(r.durationSec % 60)}초` : "확인 안 됨";
     const lines = [
-      `음원 생성 완료 — Google ${r.label} (${r.model})`,
+      `음원 생성 완료 — Google ${r.label} (${r.model})${saved.saved ? "" : " — 그러나 파일을 저장하지 못해 전달하지 못했습니다"}`,
       `길이: ${mm} · ${r.ext.toUpperCase()} · ${Math.round(r.buffer.length / 1024)}KB · 생성 ${r.seconds}초`,
+      ...r.notes, unusedNote(name, args, ["elevenlabs_model"], "Lyria로 만들었습니다"), ...argNotes,
       saved.saved ? `파일 주소(브라우저에서 바로 재생): ${saved.url}` : `파일 저장 안 됨: ${saved.reason}`,
       saved.saved ? `내려받기: ${saved.downloadUrl} (보존기한 ${saved.expiresKst}까지, 이후 자동 삭제. 주소를 아는 사람은 열람 가능)` : null,
       `예상 비용(공식 가격표 기준 추정): ${usd(r.priceUsd)}`,
@@ -509,12 +562,20 @@ async function callTool(name, rawArgs, ctx) {
       }
     } else if (by === "gemini_actual") {
       const k = new Date(Date.now() + 9 * 3600000), month = k.toISOString().slice(0, 7);
+      let gl = null;
+      try { gl = JSON.parse(process.env.GEMINI_CREDIT_LEDGER || "null"); } catch (e) { gl = null; }
+      const hasLedger = !!(gl && Array.isArray(gl.entries) && gl.entries.length);
+      const first = hasLedger ? gl.entries.map((x) => x.date).sort()[0] : null;
       let cached = await U.cacheGet("gemini_costs"), res, fetchedAt, stale = null;
-      if (cached && cached.month === month && Date.now() - cached.at < 3600000) { res = cached.res; fetchedAt = cached.at; }
+      const usable = !!cached && cached.month === month && cached.since === first;
+      if (usable && Date.now() - cached.at < 3600000) { res = cached.res; fetchedAt = cached.at; }
       else {
-        try { res = await GB.fetchGeminiCosts(); fetchedAt = Date.now(); await U.cacheSet("gemini_costs", { month, at: fetchedAt, res }); }
-        catch (e) { if (!cached || cached.month !== month) throw e; res = cached.res; fetchedAt = cached.at; stale = e.message; }
+        try { res = await GB.fetchGeminiCosts(first); fetchedAt = Date.now(); await U.cacheSet("gemini_costs", { month, since: first, at: fetchedAt, res }); }
+        catch (e) { if (!usable) throw e; res = cached.res; fetchedAt = cached.at; stale = e.message; }
       }
+      // 'prior' = 첫 충전일부터 지난달 1일 전까지의 합 — 잔액에만 쓰고 날짜별 표에는 싣지 않는다(1.5.0 전에는 빠져 두 달 뒤부터 잔액이 많게 나왔다)
+      const priorRows = res.rows.filter((x) => x.date === "prior");
+      res = Object.assign({}, res, { rows: res.rows.filter((x) => x.date !== "prior") });
       const r2 = (v) => Math.round(v * 100) / 100;
       const net = (x) => x.cost; // 크레딧 차감 전 사용액 — 선불 충전금이 결제 내역에 크레딧으로 잡히면 차감 후 금액은 0이 되므로
       const cur = res.rows.filter((x) => x.date.slice(0, 7) === month);
@@ -525,14 +586,12 @@ async function callTool(name, rawArgs, ctx) {
           .concat(res.rows.map((x) => ({ 날짜: x.date, 항목: x.sku, 금액: r2(net(x)), 통화: x.currency, 월: x.date.slice(0, 7), 상태: "정상" }))) };
       // 선불 충전 잔액(GEMINI_CREDIT_LEDGER JSON): {currency:"KRW", fx:원/달러, entries:[{date:KST 날짜, add:충전액}], snapshot:{at:ISO, balance:화면 잔액}}
       // 결제 내역이 들어오면 충전 합 − 첫 충전일 이후 실제 청구, 아직이면 화면 잔액 − 그 뒤 서버 추정 비용 × 환율.
-      let gl = null;
-      try { gl = JSON.parse(process.env.GEMINI_CREDIT_LEDGER || "null"); } catch (e) { gl = null; }
-      if (gl && Array.isArray(gl.entries) && gl.entries.length) {
-        const fx = Number(gl.fx) || 0, first = gl.entries.map((x) => x.date).sort()[0];
+      if (hasLedger) {
+        const fx = Number(gl.fx) || 0;
         const adds = gl.entries.reduce((a, x) => a + Number(x.add || 0), 0);
         let bal, basis;
         if (!res.notReady) {
-          const spent = res.rows.filter((x) => x.date >= first).reduce((a, x) => a + net(x), 0);
+          const spent = priorRows.concat(res.rows.filter((x) => x.date >= first)).reduce((a, x) => a + net(x), 0);
           bal = adds - spent; basis = `충전 합 ${Math.round(adds)} − ${first} 이후 실제 청구 ${Math.round(spent)}(결제 내역)`;
         } else if (gl.snapshot && fx) {
           const est = await U.sumEstimate(["gemini", "lyria"], gl.snapshot.at);
@@ -542,11 +601,12 @@ async function callTool(name, rawArgs, ctx) {
         }
         if (bal != null) {
           const estMonthUsd = await U.sumEstimate(["gemini", "lyria"], new Date(Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), 1) - 9 * 3600000).toISOString());
-          const perDay = fx ? estMonthUsd * fx / k.getUTCDate() : 0;
+          // 결제 내역이 있으면 그 실제 금액으로, 없으면 서버 추정으로 하루 평균을 낸다
+          const perDay = (res.notReady ? estMonthUsd * fx : Math.max(total, estMonthUsd * fx)) / k.getUTCDate();
           const runout = perDay > 0 ? new Date(Date.now() + 9 * 3600000 + bal / perDay * 86400000).toISOString().slice(0, 10) : null;
           out.meta["남은 충전 잔액"] = Math.round(bal);
           out.meta["잔액 기준"] = basis;
-          out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", 금액: Math.round(bal), 충전액: Math.round(adds), "누적 사용": Math.round(adds - bal), 통화: gl.currency || "KRW", 월: month, 상태: "정상", 환율: fx || null, 비고: (runout ? `이번 달 하루 평균(추정)으로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · ${basis}` });
+          out.rows.unshift({ 날짜: "", 항목: "(남은 충전 잔액)", 금액: Math.round(bal), 충전액: Math.round(adds), "누적 사용": Math.round(adds - bal), 통화: gl.currency || "KRW", 월: month, 상태: "정상", 환율: fx || null, 비고: (runout ? `이번 달 하루 평균 약 ${Math.round(perDay)}원으로 쓰면 ${runout}쯤 소진` : "이번 달 사용 없음") + ` · ${basis}` });
         }
       }
     } else if (by === "cloud_actual") {
@@ -580,7 +640,10 @@ async function callTool(name, rawArgs, ctx) {
     const md = [`미디어 생성 사용량 — ${by} (${rows.length}행, ${by === "openai_actual" ? "OpenAI 실제 청구액" : by === "gemini_actual" ? "Gemini 실제 청구액" : by === "elevenlabs_actual" ? "ElevenLabs 구독 크레딧" : by === "cloud_actual" ? "구글 클라우드 변환 서버 실제 사용량·청구액" : "비용은 추정"})`];
     if (cols.length) {
       md.push("| " + cols.join(" | ") + " |", "|" + cols.map(() => "---").join("|") + "|");
-      rows.slice(0, 60).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
+      rows.slice(0, USAGE_TABLE_MAX).forEach((r) => md.push("| " + cols.map((c) => (r[c] == null ? "" : String(r[c]).replace(/\|/g, "/"))).join(" | ") + " |"));
+      if (rows.length > USAGE_TABLE_MAX) md.push("", `※ 표에는 ${rows.length}행 중 앞 ${USAGE_TABLE_MAX}행만 실었습니다. 전체는 구조화 결과(structuredContent.rows)에 있습니다.`);
+      const kept = out.meta && out.meta["보관_건수"];
+      if (by === "recent" && kept > rows.length) md.push("", `※ 기록 ${kept}건 중 최근 ${rows.length}건입니다. 더 보려면 limit을 키우세요(최대 200).`);
     } else md.push("기록 없음");
     return { content: [{ type: "text", text: md.join("\n") }], structuredContent: Object.assign({ group_by: by }, out), isError: false };
   }

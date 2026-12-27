@@ -70,3 +70,15 @@ GEMINI_API_KEY=... node scripts/smoketest.js image    # 실제 생성 1회(약 $
 ## cloud_actual (2026-12-13)
 
 `media_usage(group_by="cloud_actual")` — 구글 클라우드 변환 서버(Cloud Run `hwp-render`, web-reader-mcp/cloudrun-hwp — 한글 쪽 그림·Office 대체 변환)의 Cloud Run·Cloud Build·Artifact Registry 실제 사용량·청구액을 같은 결제 내역 BigQuery 내보내기(`GCP_BILLING_DATASET`)에서 읽는다. 이번 달·지난달(한국시간 월) 서비스×SKU별 사용량(가격 단위)·사용액·크레딧(무료 등급 FREE_TIER 포함)·차감 후 청구액, Cloud Run 무료 등급(요청 기반 결제: 180,000 vCPU초·360,000 GiB초·요청 200만 건) 대비 사용률. 1시간 캐시. 운영 현황 대시보드가 이 값을 그린다.
+
+## 1.5.0 (2026-12-28) — 말없이 바뀌던 값 고침
+
+- 목록에 없는 화면비·해상도·모델, 범위 밖 숫자는 **과금 전에 거절**한다. 대화 음성에 못 쓰는 모델, ElevenLabs 음원 WAV, 가사+연주곡 동시 지정도 거절.
+- 모델이 못 내는 해상도는 요청보다 큰 것 중 가장 가까운 크기로(전에는 늘 최대 크기 — 512 요청이 4K).
+- Lyria에 준 가사·연주곡·길이는 프롬프트에 글로 넣는다. 적용하지 못한 지정은 결과에 적는다.
+- 저장에 실패하면 한 번 더 시도하고, 이미지는 3MB까지 응답에 실으며, 전달하지 못하면 오류로 돌려준다.
+- 받아쓰기: 한 사람이 길게 말해도 1분 뒤 문장 끝(늦어도 2분)마다 시각을 붙인다. 고유명사 100개 초과분은 알린다.
+- `gemini_actual` 충전 잔액은 첫 충전일부터의 사용액을 모두 뺀다. 하루 평균은 결제 내역 금액으로 낸다.
+- 사용량 표는 200행까지, 목소리 찾기(mine)는 용도(use_case)도 거른다.
+
+모의 시험(과금 없음): `node scripts/mocktest.js`

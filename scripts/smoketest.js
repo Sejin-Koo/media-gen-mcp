@@ -43,7 +43,7 @@ async function rpc(body, { url = "/api/mcp", headers = {} } = {}) {
   if (fs.existsSync("/home/claude/test_out/nb21_0.jpg")) console.log("jpeg 크기", G.imageDims(fs.readFileSync("/home/claude/test_out/nb21_0.jpg")));
 
   if (process.argv[2] === "image") {
-    r = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "media_generate_image", arguments: { prompt: "A simple flat icon of a blue paper airplane, white background, no text.", model: "gemini-3.1-flash-lite-image", aspect_ratio: "4:3", image_size: "2K" } } });
+    r = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "media_generate_image", arguments: { prompt: "A simple flat icon of a blue paper airplane, white background, no text.", engine: "gemini", gemini_model: "gemini-3.1-flash-lite-image", aspect_ratio: "4:3", image_size: "1K" } } });
     console.log(r.body.result.content.map((c) => (c.type === "text" ? c.text : `[${c.type} ${c.mimeType} ${c.data.length} b64]`)).join("\n"));
   }
 })().catch((e) => { console.error(e); process.exit(1); });
